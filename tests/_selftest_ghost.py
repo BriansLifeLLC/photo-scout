@@ -7,7 +7,7 @@ filenames by appending -1, -2 exactly as Ghost does. That second behavior is
 the trap the whole naming scheme exists to avoid, so the test asserts it never
 fires.
 """
-import base64, contextlib, hashlib, hmac, io, json, os, re, shutil, sqlite3, sys, threading
+import base64, contextlib, gc, hashlib, hmac, io, json, os, re, shutil, sqlite3, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import numpy as np
@@ -17,6 +17,9 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("ghost")
 import photo_scout as ps
 import photo_scout_ghost as pg
 
@@ -150,7 +153,7 @@ SITE = f"http://127.0.0.1:{srv.server_address[1]}"
 # ---------------------------------------------------------------------------
 # Fixture: a scored library whose filenames deliberately collide across folders
 # ---------------------------------------------------------------------------
-LIB = Path("/tmp/gh_lib"); OUT = Path("/tmp/gh_out")
+LIB = SCRATCH / "gh_lib"; OUT = SCRATCH / "gh_out"
 for d in (LIB, OUT):
     shutil.rmtree(d, ignore_errors=True)
 LIB.mkdir(parents=True)
@@ -183,10 +186,10 @@ for folder, shot in FOLDER_DATES.items():
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.55, 3.9, 6.1)),
-                "nima_raw": float(np.clip(4.9 + np.cos(self.n * 1.2) * 0.5, 3.1, 6.2)),
+        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.55, 3.9, 6.1)),
+                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.2) * 0.5, 3.1, 6.2)),
                 "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 ps.Scorer = FakeScorer
@@ -198,14 +201,15 @@ with contextlib.redirect_stdout(io.StringIO()):
 db = sqlite3.connect(OUT / "scores.sqlite3"); db.row_factory = sqlite3.Row
 short = db.execute("SELECT * FROM photos WHERE error IS NULL AND dup_of IS NULL "
                    "AND verdict IN ('TOP PICK','STRONG')").fetchall()
+db.close()                # Windows will not let --reset delete a file that is open
 print(f"fixture: {len(short)} shortlisted photographs\n")
 
-# Tags, keyed by the local path exactly as the browser would export them.
-tags = {short[0]["path"]: ["Lake Photos", "Sunset"], short[1]["path"]: ["Desert"]}
+# The photographer's own tags, which must never reach the published page.
+tags = {short[0]["path"]: ["Quokka One", "Zanzibar"], short[1]["path"]: ["Okapi"]}
 (OUT / "tags.json").write_text(json.dumps(tags), encoding="utf-8")
 
 
-MANIFEST = Path("/tmp/gh_manifest.sqlite3")
+MANIFEST = SCRATCH / "gh_manifest.sqlite3"
 MANIFEST.unlink(missing_ok=True)
 
 def run(*a):
@@ -301,6 +305,22 @@ check("every stored name matches the scheme",
 check("no original filename leaked into Ghost",
       not any("DSC_" in n for n in stored))
 
+print("\n=== progress while uploading ===")
+steps = re.findall(r"^.*?  (\d+) of (\d+)  (\S+)", log, re.M)
+files = len(short) * 2
+check("one numbered line per file, in order",
+      [(int(a), int(b)) for a, b, _ in steps] == [(i, files) for i in range(1, files + 1)],
+      str(steps))
+check("it names the photograph", {n for *_, n in steps} == {r["filename"] for r in short})
+check("and says up front how much there is",
+      f"Uploading {files} files (" in log)
+left = pg.time_left
+check("no estimate until a few have gone up", left([2.0] * 5, 500) == "")
+check("nor on the last one", left([2.0] * 30, 0) == "")
+check("minutes", left([2.0] * 30, 360) == ", about 12 min left", left([2.0] * 30, 360))
+check("hours", left([10.0] * 6, 400) == ", about 1 h 7 min left", left([10.0] * 6, 400))
+check("the last minute", left([2.0] * 30, 10) == ", under a minute left")
+
 print("\n=== page creation uses the native lexical format ===")
 # Look at the request URLs actually used, not at prose mentioning the mistake.
 import inspect
@@ -310,7 +330,7 @@ check("create_page posts to a bare /pages/", ("POST", "/pages/") in _paths, str(
 check("no source= query parameter on the request",
       not any("source=" in path for _, path in _paths), str(_paths))
 # The mock now 422s on source=lexical, so a regression fails the publish above.
-check("the mock would have caught it", "source=lexical" in Path(__file__).read_text())
+check("the mock would have caught it", "source=lexical" in Path(__file__).read_text(encoding="utf-8"))
 
 print("\n=== the published page ===")
 page = STATE["pages"]["photos"]
@@ -336,9 +356,8 @@ check("every entry has a thumbnail url", all(e["th"] for e in data))
 check("every entry has a photo_id", all(re.fullmatch(r"[0-9a-f]{16}", e["id"]) for e in data))
 check("only shortlist verdicts present",
       {e["v"] for e in data} <= {"TOP PICK", "STRONG"}, str({e["v"] for e in data}))
-tagged = [e for e in data if e.get("t")]
-check("tags carried through, re-keyed by photo_id", len(tagged) == 2,
-      str([(e["n"], e["t"]) for e in tagged]))
+check("tags in tags.json are not published",
+      not any("t" in e for e in data) and not any(t in gal for ts in tags.values() for t in ts))
 check("heart buttons wired to photo ids", "data-photo-id" in gal or "photoId" in gal)
 
 print("\n=== capture dates reach the payload ===")
@@ -400,6 +419,7 @@ check("warns if pointed inside the output directory",
 
 print("\n=== survives a photo_scout --reset ===")
 manifest_before = pg.Manifest(MANIFEST).count()
+gc.collect()              # closes x.sqlite3 above, which Windows could not delete while open
 with contextlib.redirect_stdout(io.StringIO()):
     ps.main(["--root", str(LIB), "--reset", "--yes"])
 check("scores database was rebuilt", (OUT / "scores.sqlite3").exists())
@@ -637,7 +657,7 @@ print("\n=== error handling ===")
 rc, log = run("--key", "garbage-no-colon")
 check("bad key fails cleanly with a message, not a traceback",
       rc == 2 and "must look like" in log and "Traceback" not in log, f"rc={rc}")
-rc, log = run("--out", "/tmp/does-not-exist", "--key", ADMIN_KEY)
+rc, log = run("--out", str(SCRATCH / "does-not-exist"), "--key", ADMIN_KEY)
 check("missing database explained", rc == 2 and "no scores database" in log)
 
 print("\n--- a wrong key says WHICH wrong key it is")
@@ -737,34 +757,40 @@ check("no admin hostname leaked into the published markup",
       "admin." not in gal2 and "127.0.0.1" not in gal2)
 check("no absolute image origins at all", 'src="http' not in gal2 and '"th":"http' not in gal2)
 
-print("\n=== tags saved from the published page can be baked back in ===")
-# The page downloads psc-web-tags.json keyed by photo_id, which is exactly the
-# key the publisher already uses - no translation, only validation.
-ids = [pg.photo_id_for(r["rel_path"] or r["filename"]) for r in short[:2]]
-WEB = OUT.parent / "psc-web-tags.json"
-WEB.write_text(json.dumps({
-    ids[0]: ["Gallery Wall", "Sold"],
-    ids[1]: ["<script>alert(1)</script>", "Print Me"],
-    "deadbeefdeadbeef": ["Orphan"],     # a photograph no longer in the report
-    "notanid": ["Junk"],
-}), encoding="utf-8")
-rc, log = run("--dry-run", "--web-tags", str(WEB), "--emit-html", "web.html")
-check("publish accepts the file", rc == 0, f"rc={rc}\n{log[-300:]}")
-_wd = json.loads(re.search(r'class="psc-data">(.*?)</script>',
-                           (OUT / "web.html").read_text(encoding="utf-8"), re.S)
-                 .group(1).replace("<\\/", "</"))["p"]
-by_id = {e["id"]: e.get("t", []) for e in _wd}
-check("web tags reach the payload", by_id.get(ids[0]) == ["Gallery Wall", "Sold"],
-      str(by_id.get(ids[0])))
-check("markup is stripped from a hand-edited file",
-      by_id.get(ids[1]) == ["Print Me", "scriptalert1script"] or
-      all("<" not in t for t in by_id.get(ids[1], [])), str(by_id.get(ids[1])))
-check("no raw script tag reaches the page",
-      "<script>alert(1)</script>" not in (OUT / "web.html").read_text(encoding="utf-8"))
-check("an id that is no longer in the report is reported, not crashed on",
-      "no longer in the report" in log, [l for l in log.splitlines() if "Web tags" in l])
-rc, log = run("--dry-run", "--web-tags", str(OUT / "nope.json"))
-check("a missing file fails cleanly", rc == 2 and "no such file" in log, f"rc={rc}")
+print("\n=== --no-tags ===")
+rc, _ = run("--dry-run", "--emit-html", "notags.html", "--view", "all", "--no-tags")
+bare = (OUT / "notags.html").read_text(encoding="utf-8")
+check("publishes", rc == 0)
+check("no tagging markup, styles or code in the page",
+      not re.search(r"psc-tag|psc-save|psc-load|psc-chips|psc-tags|TAGS|[Ss]ave tags|"
+                    r"[Ll]oad tags|rating or tag|add tag|localStorage.*tags", bare),
+      str(re.findall(r".{0,30}(?:psc-tag|psc-chips|TAGS).{0,30}", bare)[:3]))
+rc, _ = run("--dry-run", "--emit-html", "withtags.html", "--view", "all")
+check("the markers never reach a normal page",
+      "TAGS{" not in (OUT / "withtags.html").read_text(encoding="utf-8"))
+with _tools.browser(ok)() as pw:
+    br = pw.chromium.launch(); B = br.new_page(); bare_errors = []
+    B.on("pageerror", lambda e: bare_errors.append(str(e)))
+    B.goto((OUT / "notags.html").as_uri()); B.wait_for_selector(".psc-card")
+    count = lambda: B.eval_on_selector_all(".psc-card:not(.psc-hidden)", "e => e.length")  # noqa: E731
+    everything = count()
+    check("cards have no tag box", everything == len(short)
+          and B.eval_on_selector_all(".psc-card input", "e => e.length") == 0)
+    B.click(".psc-q"); B.keyboard.type("zzzz"); B.wait_for_timeout(300)
+    none = count()
+    B.keyboard.press("ArrowDown"); B.keyboard.press("Enter"); B.keyboard.press("Escape")
+    B.wait_for_timeout(250)
+    check("search still filters, and Escape clears it",
+          none == 0 and count() == everything, f"{none} then {count()}")
+    B.click('.psc-bar button[data-band="TOP PICK"]'); B.wait_for_timeout(150)
+    check("the rating buttons still filter", 0 < count() <= everything)
+    B.click('.psc-bar button[data-band="all"]')
+    B.select_option(".psc-sort", "name-asc"); B.wait_for_timeout(150)
+    B.click(".psc-vfolders"); B.wait_for_timeout(200); B.click(".psc-vall"); B.wait_for_timeout(200)
+    B.locator(".psc-card img").first.click(); B.wait_for_timeout(250)
+    check("the lightbox opens", B.eval_on_selector(".psc-lb", "e => e.classList.contains('open')"))
+    check("no script errors", not bare_errors, str(bare_errors[:2]))
+    br.close()
 
 print("\n=== the gallery in a real browser ===")
 # --view all, because everything below is about the photo grid itself - the
@@ -775,7 +801,7 @@ rc, _ = run("--dry-run", "--emit-html", "browse.html", "--title", "Photographs",
 page_path = OUT / "browse.html"
 check("preview page emitted", rc == 0 and page_path.exists())
 
-from playwright.sync_api import sync_playwright
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     br = pw.chromium.launch(); P = br.new_page()
     js_errors = []
@@ -863,12 +889,12 @@ with sync_playwright() as pw:
     notes = P.eval_on_selector_all(".psc-note", "e => e.map(x => x.textContent)")
     check("a note on every card", len(notes) == total, f"{len(notes)} of {total}")
     check("all of them follow the short shape",
-          all(re.fullmatch(r"Aesthetic \d+ \u00b7 Technical \d+ \u00b7 [^\u00b7]+"
+          all(re.fullmatch(r"Aesthetic \d+ \u00b7 [^\u00b7]+"
                            r"(?: \u00b7 [^\u00b7]+)?", n) for n in notes),
           str([n for n in notes if "Aesthetic" not in n][:2]))
     check("the subject is capitalised",
-          all(n.split(" \u00b7 ")[2][0].isupper() for n in notes),
-          str(sorted({n.split(" \u00b7 ")[2] for n in notes})[:3]))
+          all(n.split(" \u00b7 ")[1][0].isupper() for n in notes),
+          str(sorted({n.split(" \u00b7 ")[1] for n in notes})[:3]))
     check("none of the old boilerplate survives",
           not any(g in n for n in notes for g in
                   ("clean execution", "squarely on your", "/100", "Video frame at")),
@@ -886,7 +912,7 @@ with sync_playwright() as pw:
     check("the note is still searchable",
           all(w.lower() in P.eval_on_selector(
                   f'.psc-card[data-photo-id="{e["id"]}"]', "e => e.dataset.search")
-              for e in data[:5] for w in e["note"].split(" \u00b7 ")[2:3]),
+              for e in data[:5] for w in e["note"].split(" \u00b7 ")[1:2]),
           "")
 
     print("\n--- thumbnail size")
@@ -1335,9 +1361,7 @@ with sync_playwright() as pw:
     check("every card has a tag box",
           P.eval_on_selector_all(".psc-taginput", "e => e.length") == total,
           str(P.eval_on_selector_all(".psc-taginput", "e => e.length")))
-    check("tags published with the page render as editable chips",
-          len(all_tags()) > 0 and P.eval_on_selector_all(
-              ".psc-card .psc-tag button", "e => e.length") > 0, str(all_tags()))
+    check("the page starts with no tags", not all_tags(), str(all_tags()))
 
     card = P.locator(".psc-card").first
     card.locator(".psc-taginput").click()
@@ -1416,6 +1440,31 @@ with sync_playwright() as pw:
     P.reload(); P.wait_for_timeout(500)
     check("they survive a reload", all_tags() == tags_then,
           f"{all_tags()} vs {tags_then}")
+
+    print("\n--- Load tags")
+    attached = []
+    def load(obj):
+        with P.expect_file_chooser() as fc:
+            P.click(".psc-load")
+        attached.append(fc.value.element.evaluate("e => e.isConnected"))
+        fc.value.set_files({"name": "mine.json", "mimeType": "application/json",
+                            "buffer": json.dumps(obj).encode()})
+        P.wait_for_timeout(350)
+        return P.eval_on_selector(".psc-toast", "e => e.textContent")
+    pids = P.eval_on_selector_all(".psc-card", "e => e.map(c => c.dataset.photoId)")
+    was = stored()
+    said = load({"D:\\Photos\\a.jpg": ["Lake"]})
+    check("a file from the local report is recognized as not for this page",
+          "None of the photographs" in said and stored() == was, said)
+    P.once("dialog", lambda d: d.accept())
+    said = load({pids[0]: ["Loaded", "<i>"], "deadbeefdeadbeef": ["Gone"]})
+    check("tags load, and replace what was there",
+          json.loads(stored()) == {pids[0]: ["i", "Loaded"]}
+          and "loaded for 1 photo, 1 not on this page" in said, f"{said} {stored()}")
+    P.locator(".psc-toast button").click(); P.wait_for_timeout(250)
+    check("the picker is in the page while open, and gone after",
+          all(attached) and P.eval_on_selector_all("input[type=file]", "e => e.length") == 0)
+    check("Undo puts the earlier tags back", json.loads(stored()) == json.loads(was), stored())
     check("no JS errors anywhere in the tagging session", not js_errors, str(js_errors[:2]))
     P.evaluate("() => localStorage.clear()")
 

@@ -23,12 +23,14 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from playwright.sync_api import sync_playwright
 
 # The suites live in tests/ but import the scripts from the repository root,
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("slideshow")
 
 import photo_scout as ps                       # noqa: E402
 import photo_scout_ghost as pg                 # noqa: E402
@@ -43,7 +45,7 @@ def check(label, cond, extra=""):
 STEP_MS, IDLE_MS = 700, 500          # what the fixtures run at
 FAST_PRESETS = [300, STEP_MS, 1500, 3000]   # the speed button's steps, wound down
 REAL_LABELS = ["8s", "15s", "30s", "4s", "8s"]  # the real ones, from the default
-OUT = Path("/tmp/ps_slide"); LIB = Path("/tmp/ps_slide_lib")
+OUT = SCRATCH / "ps_slide"; LIB = SCRATCH / "ps_slide_lib"
 for d in (OUT, LIB):
     shutil.rmtree(d, ignore_errors=True)
 OUT.mkdir(parents=True)
@@ -87,15 +89,15 @@ _shell = ("<!doctype html><html lang='en'><head><meta charset='utf-8'>"
           "<meta name='viewport' content='width=device-width, initial-scale=1'>"
           "<title>Photo Scout Gallery</title></head><body style='margin:0;background:#111'>"
           "{}</body></html>")
-GALLERY.write_text(_shell.format(hurry(pg.build_gallery_html(items, {}))), encoding="utf-8")
+GALLERY.write_text(_shell.format(hurry(pg.build_gallery_html(items))), encoding="utf-8")
 GALLERY_REAL = OUT / "gallery_real.html"
-GALLERY_REAL.write_text(_shell.format(pg.build_gallery_html(items, {})), encoding="utf-8")
+GALLERY_REAL.write_text(_shell.format(pg.build_gallery_html(items)), encoding="utf-8")
 # With a heart service configured, so the foot of the overlay carries the hearts
 # pill too - the most crowded that row ever gets. The service is unreachable;
 # the pill keeps its space while it waits, which is what the layout check needs.
 GALLERY_HEARTS = OUT / "gallery_hearts.html"
 GALLERY_HEARTS.write_text(_shell.format(pg.build_gallery_html(
-    items, {}, hearts_url="https://hearts.example.invalid")), encoding="utf-8")
+    items, hearts_url="https://hearts.example.invalid")), encoding="utf-8")
 
 # ---------------------------------------------------------------------------
 # The local report, from a real scoring run
@@ -116,10 +118,10 @@ for folder, count in SPEC:
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": float(np.clip(5.0 + np.sin(self.n) * .6, 3.9, 6.1)),
-                "nima_raw": float(np.clip(4.9 + np.cos(self.n) * .5, 3.1, 6.2)),
+        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n) * .6, 3.9, 6.1)),
+                "musiq_raw": float(np.clip(4.9 + np.cos(self.n) * .5, 3.1, 6.2)),
                 "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 
@@ -307,6 +309,7 @@ def run_touch(page, name, tile, shot, lb, play, idle):
           not page.eval_on_selector(lb, "e => e.classList.contains('open')"))
 
 
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     errors = []

@@ -9,7 +9,7 @@ rather than a mock.
 The most important test in here is the last one: with the service returning
 errors, the gallery must be completely usable and the hearts simply absent.
 """
-import contextlib, io, json, os, shutil, socket, sys, threading
+import contextlib, io, os, shutil, socket, sys, threading
 from pathlib import Path
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import make_server, WSGIServer
@@ -21,10 +21,14 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("hearts_browser")
+_tools.need("flask")
 sys.path.insert(0, str(ROOT / "hearts"))
 
-LIB = Path("/tmp/hb_lib"); OUT = Path("/tmp/hb_out")
-DB = Path("/tmp/hb_hearts/hearts.sqlite3")
+LIB = SCRATCH / "hb_lib"; OUT = SCRATCH / "hb_out"
+DB = SCRATCH / "hb_hearts/hearts.sqlite3"
 for d in (LIB, OUT, DB.parent):
     shutil.rmtree(d, ignore_errors=True)
 os.environ["HEARTS_DB"] = str(DB)
@@ -110,10 +114,10 @@ for folder, day in (("2011-06-28 - Wyoming", "2011:06:28"),
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
-                "nima_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
+        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
+                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
                 "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 
@@ -124,7 +128,7 @@ pg.ps.DEFAULT_OUT_DIR = OUT
 with contextlib.redirect_stdout(io.StringIO()):
     ps.main(["--root", str(LIB)])
 
-MANIFEST = Path("/tmp/hb_manifest.sqlite3"); MANIFEST.unlink(missing_ok=True)
+MANIFEST = SCRATCH / "hb_manifest.sqlite3"; MANIFEST.unlink(missing_ok=True)
 
 
 def publish(*extra):
@@ -176,19 +180,52 @@ check("it needs to know where the service is",
       pg.main(["--site", ORIGIN, "--out", str(OUT), "--manifest", str(MANIFEST),
                "--hearts-register-only"]) == 2)
 
-# The fixture sets HEARTS_ADMIN_TOKEN for the service itself; drop it for this
-# one call so we see what a user with no token configured actually gets.
+# A refusal is not reported as success.
+def ghost(*extra):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = pg.main(["--site", ORIGIN, "--out", str(OUT), "--manifest", str(MANIFEST), *extra])
+    return rc, out.getvalue()
+
+
+rc, log3 = ghost("--hearts-url", "/api/hearts", "--hearts-register-only",
+                 "--hearts-token", "wrong-token")
+check("a refused token is an error, not 'updated'",
+      rc == 1 and "could not update the heart allowlist" in log3
+      and "Allowlist updated" not in log3, f"rc={rc} {log3[-300:]}")
+
+print("\n=== hearts without the admin token ===")
+# The fixture sets HEARTS_ADMIN_TOKEN for the service itself; drop it for these
+# calls so we see what a user with no token configured actually gets.
 _saved = os.environ.pop("HEARTS_ADMIN_TOKEN")
-buf = io.StringIO()
-with contextlib.redirect_stdout(buf):
-    pg.main(["--site", ORIGIN, "--out", str(OUT), "--manifest", str(MANIFEST),
-             "--hearts-url", "/api/hearts", "--dry-run", "--emit-html", "warn.html"])
-warn = buf.getvalue()
+_ghost_key = os.environ.pop("GHOST_ADMIN_KEY", None)
+KEY = "0" * 24 + ":" + "0" * 64
+_calls = STATE["api_calls"]
+need = "ERROR: --hearts-url needs the heart service's admin token"
+rc, log3 = ghost("--key", KEY, "--hearts-url", "/api/hearts")
+check("publishing stops", rc == 2 and need in log3, f"rc={rc} {log3[-300:]}")
+check("before anything is uploaded or sent",
+      "Upload" not in log3 and STATE["api_calls"] == _calls and "Images:" not in log3, log3[-300:])
+check("it shows both shells and the way to go without",
+      "export HEARTS_ADMIN_TOKEN=" in log3 and "$env:HEARTS_ADMIN_TOKEN = " in log3
+      and "Leave out --hearts-url" in log3)
+rc, log3 = ghost("--hearts-url", "/api/hearts")
+check("with the Ghost key missing too, both are named at once",
+      rc == 2 and need in log3 and "an Admin API key is required" in log3, log3[-400:])
+rc, log3 = ghost("--hearts-url", "/api/hearts", "--hearts-register-only")
+check("--hearts-register-only stops too, asking only for the token",
+      rc == 2 and need in log3 and "Admin API key" not in log3
+      and "Leave out" not in log3, log3[-300:])
+rc, log3 = ghost("--hearts-url", "/api/hearts", "--dry-run", "--emit-html", "warn.html")
+check("a dry run still works, and says the token is missing",
+      rc == 0 and "WARNING: no heart admin token" in log3 and need not in log3, log3[-400:])
+rc, log3 = ghost("--dry-run", "--emit-html", "warn.html")
+check("without --hearts-url nothing is said about it",
+      rc == 0 and "admin token" not in log3 and "Hearts:" not in log3, log3[-300:])
 os.environ["HEARTS_ADMIN_TOKEN"] = _saved
-check("publishing with hearts but no token warns loudly",
-      "WARNING" in warn and "unknown photo_id" in warn, warn[-400:])
-check("the warning names the way out",
-      "--hearts-register-only" in warn, warn[-400:])
+if _ghost_key is not None:
+    os.environ["GHOST_ADMIN_KEY"] = _ghost_key
+
 # A dry run must never contact the service, but it should still say what a
 # real run would do.
 _calls = STATE["api_calls"]
@@ -205,8 +242,8 @@ check("and contacts the service anyway - no", STATE["api_calls"] == _calls,
       f"{STATE['api_calls'] - _calls} calls made during a dry run")
 
 print("\n=== in a browser ===")
-from playwright.sync_api import sync_playwright                      # noqa: E402
 
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     errors = []

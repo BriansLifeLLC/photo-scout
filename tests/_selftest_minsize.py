@@ -11,7 +11,7 @@ Two separate ideas that happen to share a subject:
      out identical, because resolution is a fact about the file rather than a
      quality of the picture, and the photographer judges it themselves.
 
-The second is the one that can rot silently: NIMA is handed pixels directly and
+The second is the one that can rot silently: MUSIQ is handed pixels directly and
 its output moves with input size, and Laplacian variance rises with pixel count
 by construction. So the test below does not merely assert the invariant - it
 first demonstrates the failure mode that would exist without the normalization,
@@ -26,6 +26,8 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("minsize")
 import photo_scout as ps                      # noqa: E402
 import photo_scout_ghost as pg                # noqa: E402
 
@@ -56,7 +58,7 @@ for size, floor, want in (
 
 
 print("\n=== read_dimensions ===")
-TMP = Path("/tmp/minsize_probe"); shutil.rmtree(TMP, ignore_errors=True)
+TMP = SCRATCH / "minsize_probe"; shutil.rmtree(TMP, ignore_errors=True)
 TMP.mkdir(parents=True)
 Image.new("RGB", (1234, 567), (90, 120, 60)).save(TMP / "wide.jpg", "JPEG")
 check("reads a JPEG header", ps.read_dimensions(TMP / "wide.jpg") == (1234, 567),
@@ -106,17 +108,17 @@ seen_sizes = []
 class SizeSpy:
     """Stands in for the real Scorer and records the canvas it is handed."""
     def __init__(self, *a, **k): pass
-    def score(self, img):
+    def score(self, img, detail=None):
         seen_sizes.append(img.size)
-        return {"aesthetic_raw": 5.4, "nima_raw": 5.1, "subject_score": 95.0,
+        return {"laion_raw": 5.4, "musiq_raw": 5.1, "subject_score": 95.0,
                 "subject_label": ps.PRIMARY_PROMPTS[0][1], "subject_tier": "primary"}
 
 spy = SizeSpy()
-CANVAS = Path("/tmp/minsize_canvas"); shutil.rmtree(CANVAS, ignore_errors=True)
+CANVAS = SCRATCH / "minsize_canvas"; shutil.rmtree(CANVAS, ignore_errors=True)
 for w, h in ((2400, 1600), (1200, 800), (600, 400), (520, 347), (400, 267)):
     img = base.resize((w, h), Image.LANCZOS)
     img.info["psc_native"] = (w, h)
-    res = ps.PhotoResult(path=f"/tmp/x{w}.jpg", rel_path=f"x{w}.jpg",
+    res = ps.PhotoResult(path=str(CANVAS / f"x{w}.jpg"), rel_path=f"x{w}.jpg",
                          folder="(root)", filename=f"x{w}.jpg", mtime=0.0, size=0)
     ps._score_one(img, res, spy, CANVAS, False, False)
     check(f"{w}x{h} records its native size", (res.width, res.height) == (w, h),
@@ -132,7 +134,7 @@ check("including images smaller than the canvas, which are scaled up",
 
 
 print("\n=== end to end: the floor ===")
-LIB = Path("/tmp/minsize_lib"); OUT = Path("/tmp/minsize_out")
+LIB = SCRATCH / "minsize_lib"; OUT = SCRATCH / "minsize_out"
 for d in (LIB, OUT):
     shutil.rmtree(d, ignore_errors=True)
 
@@ -173,10 +175,10 @@ for name, size in {**JUNK, **KEEP}.items():
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
-                "nima_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
+        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
+                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
                 "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 
@@ -210,7 +212,7 @@ check("nothing in the library was touched",
 
 
 print("\n--- --min-edge 0 scores everything")
-OUT0 = Path("/tmp/minsize_out0"); shutil.rmtree(OUT0, ignore_errors=True)
+OUT0 = SCRATCH / "minsize_out0"; shutil.rmtree(OUT0, ignore_errors=True)
 ps.DEFAULT_OUT_DIR = OUT0
 with contextlib.redirect_stdout(io.StringIO()):
     ps.main(["--root", str(LIB), "--out", str(OUT0), "--min-edge", "0"])
@@ -257,7 +259,7 @@ print("\n=== end to end: resolution does not move a score ===")
 # One photograph, saved at four sizes. With the model outputs held constant by
 # the stand-in scorer, any difference in composite can only come from the
 # pixel-derived measurements - which is exactly what is being tested.
-RLIB = Path("/tmp/minsize_res_lib"); ROUT = Path("/tmp/minsize_res_out")
+RLIB = SCRATCH / "minsize_res_lib"; ROUT = SCRATCH / "minsize_res_out"
 for d in (RLIB, ROUT):
     shutil.rmtree(d, ignore_errors=True)
 shoot(RLIB / "filler", 40, 3)          # a population for calibration to fit to
@@ -272,8 +274,8 @@ for w, h in SIZES:
 class ConstantScorer:
     """Identical model output for every image, so only the pixel maths varies."""
     def __init__(self, *a, **k): pass
-    def score(self, img):
-        return {"aesthetic_raw": 5.55, "nima_raw": 5.05, "subject_score": 95.0,
+    def score(self, img, detail=None):
+        return {"laion_raw": 5.55, "musiq_raw": 5.05, "subject_score": 95.0,
                 "subject_label": ps.PRIMARY_PROMPTS[0][1], "subject_tier": "primary"}
 
 
@@ -338,7 +340,7 @@ print("\n=== an older database is not disturbed ===")
 # Rows written before the width/height columns existed have no dimensions. That
 # must read as "unknown", never as "too small", or upgrading would silently
 # empty somebody's report.
-OLD = Path("/tmp/minsize_old"); shutil.rmtree(OLD, ignore_errors=True)
+OLD = SCRATCH / "minsize_old"; shutil.rmtree(OLD, ignore_errors=True)
 shutil.copytree(OUT, OLD)          # the varied-score library, so a shortlist exists
 conn = sqlite3.connect(OLD / "scores.sqlite3")
 conn.execute("UPDATE photos SET width = NULL, height = NULL")

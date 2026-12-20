@@ -1,10 +1,14 @@
 # Link previews
 
+This folder holds two optional Cloudflare Workers. This page is the link-preview
+one. The other, which serves photographs from a private bucket for
+`--s3-upload`, is in [IMAGES.md](IMAGES.md).
+
 A shared link to a Photo Scout gallery previews as the gallery. This makes it
 preview as the thing that was shared: a photograph link shows that photograph, a
 folder link shows that folder's highest-scoring frame.
 
-It is a [Cloudflare Worker](https://workers.cloudflare.com/) — about a hundred
+It is a [Cloudflare Worker](https://workers.cloudflare.com/) — about two hundred
 lines, no build step, no dependencies, no account of its own. Everything here is
 optional: the gallery works the same without it.
 
@@ -34,8 +38,8 @@ be kept in step: republish the gallery and the previews follow.
   ordinary visitor never touches this code.
 - Otherwise the page is fetched **without** those parameters, so every share of
   the same gallery hits one cached copy rather than one per photograph.
-- The photograph is looked up, and `og:` and `twitter:` tags are inserted at the
-  end of `<head>`, where they take precedence over the page's own.
+- The photograph is looked up, and its `og:` and `twitter:` tags replace the page's
+  own in `<head>`.
 - Anything unexpected — a link to a photograph since hidden, a response that is
   not HTML, an error of any kind — serves the page exactly as your site would
   have. A preview is worth nothing next to a page that loads.

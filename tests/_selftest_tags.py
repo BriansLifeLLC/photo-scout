@@ -3,7 +3,7 @@ Tagging verification: Python-side sanitizing and loading, the payload baked into
 the report, CSV export, --reset preservation, and the presence/consistency of the
 browser-side machinery (colors, chips, dropdown, filtering).
 """
-import io, contextlib, json, re, shutil, sys
+import csv, io, contextlib, json, os, re, shutil, sqlite3, sys
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -12,9 +12,12 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("tags")
 import photo_scout as ps
 
-LIB = Path("/tmp/tag_lib"); OUT = Path("/tmp/tag_out")
+LIB = SCRATCH / "tag_lib"; OUT = SCRATCH / "tag_out"
 for d in (LIB, OUT):
     shutil.rmtree(d, ignore_errors=True)
 LIB.mkdir(parents=True)
@@ -26,9 +29,9 @@ for i in range(6):
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": 5.0 + self.n * 0.1, "nima_raw": 5.0,
+        return {"laion_raw": 5.0 + self.n * 0.1, "musiq_raw": 5.0,
                 "subject_score": 90.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 ps.Scorer = FakeScorer
@@ -100,10 +103,10 @@ check("corruption explained", "Could not read" in buf.getvalue())
 with contextlib.redirect_stdout(io.StringIO()):
     check("non-object json ignored", ps.load_tags(OUT) == {})
 
-print("\n=== tags reach the report ===")
+print("\n=== tags reach the CSV files, not the page ===")
 real_tags = {
-    str(d / "DSC_0000.JPG"): ["Lake Photos", "Sunset"],
-    str(d / "DSC_0001.JPG"): ["Desert", "Lake Photos"],
+    str(d / "DSC_0000.JPG"): ["Quokka One", "Zanzibar"],
+    str(d / "DSC_0001.JPG"): ["Okapi", "Quokka One"],
 }
 (OUT / "tags.json").write_text(json.dumps(real_tags), encoding="utf-8")
 rc, log = run()
@@ -111,11 +114,13 @@ check("run succeeded with tags present", rc == 0)
 check("load reported", "Loaded 4 tags across 2 images" in log, "")
 h = (OUT / "report.html").read_text(encoding="utf-8")
 
-m = re.search(r"const TAGS = (\{.*?\});", h, re.S)
-check("payload embedded", m is not None)
-payload = json.loads(m.group(1)) if m else {}
-check("payload matches tags.json", payload == real_tags, str(sorted(payload)))
-check("placeholders replaced", "__TAGS_JSON__" not in h and "__STORAGE_KEY__" not in h)
+check("the page starts with no tags of its own", "const TAGS = {};" in h)
+check("no tag from tags.json is in the page",
+      not any(t in h for ts in real_tags.values() for t in ts))
+with open(OUT / "report.csv", encoding="utf-8-sig", newline="") as fh:
+    in_csv = {r["path"]: r["tags"] for r in csv.DictReader(fh) if r["tags"]}
+check("the CSV has them", in_csv == {k: "; ".join(v) for k, v in real_tags.items()}, str(in_csv))
+check("placeholders replaced", "__STORAGE_KEY__" not in h)
 sk = re.search(r"const STORE_KEY = '([^']+)'", h)
 check("storage key present and scoped", bool(sk) and sk.group(1).startswith("photo_scout_tags_"),
       sk.group(1) if sk else "")
@@ -172,10 +177,8 @@ check("no stray control characters in the report",
       not any(ord(c) < 9 or 13 < ord(c) < 32 for c in h))
 
 print("\n=== the JS and Python sanitizers agree (executed, not assumed) ===")
-import subprocess, shutil as _sh
-if not _sh.which("node"):
-    print("SKIP  node not available")
-else:
+import subprocess
+if _tools.have("node"):
     fn = re.search(r"( function cleanTag\(raw\) \{.*?\n \})", h, re.S)
     hue = re.search(r"( function tagHue\(name\) \{.*?\n \})", h, re.S)
     check("cleanTag extracted from the report", fn is not None)
@@ -196,14 +199,14 @@ console.log(JSON.stringify({
   hues:  inp.map(cleanTag).filter(Boolean).map(tagHue)
 }));
 """
-    Path("/tmp/_tagjs.js").write_text("const TAG_MAX = 40;\n" + (fn.group(1) if fn else "")
+    (SCRATCH / "_tagjs.js").write_text("const TAG_MAX = 40;\n" + (fn.group(1) if fn else "")
                                       + "\n" + (hue.group(1) if hue else "") + """
 const inp = JSON.parse(process.argv[2]);
 console.log(JSON.stringify({clean: inp.map(cleanTag),
                             hues: inp.map(cleanTag).filter(Boolean).map(tagHue)}));
 """, encoding="utf-8")
-    out = subprocess.run(["node", "/tmp/_tagjs.js", json.dumps(corpus)],
-                         capture_output=True, text=True)
+    out = subprocess.run(["node", str(SCRATCH / "_tagjs.js"), json.dumps(corpus)],
+                         capture_output=True, encoding="utf-8")
     if out.returncode != 0:
         check("node ran the extracted JS", False, out.stderr[:200])
     else:
@@ -224,19 +227,18 @@ console.log(JSON.stringify({clean: inp.map(cleanTag),
         distinct = len(set(hues)) / max(len(set(t for t in res["clean"] if t)), 1)
         check("distinct tags get distinct hues", distinct > 0.85, f"{distinct:.0%} unique")
         # determinism: same input twice must give the same hue
-        out2 = subprocess.run(["node", "/tmp/_tagjs.js", json.dumps(corpus)],
-                              capture_output=True, text=True)
+        out2 = subprocess.run(["node", str(SCRATCH / "_tagjs.js"), json.dumps(corpus)],
+                              capture_output=True, encoding="utf-8")
         check("hues are deterministic across runs",
               json.loads(out2.stdout)["hues"] == hues)
 
 print("\n=== CSV export ===")
-import csv as _csv
 with open(OUT / "report.csv", encoding="utf-8-sig") as fh:
-    rows = list(_csv.DictReader(fh))
+    rows = list(csv.DictReader(fh))
 check("csv has a tags column", "tags" in rows[0])
 by_name = {r["filename"]: r for r in rows}
 check("tags exported for the right image",
-      by_name["DSC_0000.JPG"]["tags"] == "Lake Photos; Sunset",
+      by_name["DSC_0000.JPG"]["tags"] == "Quokka One; Zanzibar",
       by_name["DSC_0000.JPG"]["tags"])
 check("untagged images have an empty cell", by_name["DSC_0005.JPG"]["tags"] == "")
 
@@ -250,8 +252,56 @@ check("tags.json byte-identical", (OUT / "tags.json").read_text(encoding="utf-8"
 check("derived output really was deleted and rebuilt",
       "Deleted." in log and (OUT / "scores.sqlite3").exists())
 h2 = (OUT / "report.html").read_text(encoding="utf-8")
-m2 = re.search(r"const TAGS = (\{.*?\});", h2, re.S)
-check("tags survive into the rebuilt report", json.loads(m2.group(1)) == real_tags)
+check("the rebuilt page has no tags of its own", "const TAGS = {};" in h2)
+with open(OUT / "report.csv", encoding="utf-8-sig", newline="") as fh:
+    again = {r["path"]: r["tags"] for r in csv.DictReader(fh) if r["tags"]}
+check("and the rebuilt CSV has them again", again == in_csv, str(again))
+
+print("\n=== a reset that cannot finish never costs the tags ===")
+# The way Windows refuses to delete a file that another program has open, staged
+# so that it happens on every system.
+def locked(*a, **k):
+    raise PermissionError(13, "The process cannot access the file")
+
+real_replace, real_rmtree = ps.os.replace, shutil.rmtree
+everything = sorted(p.relative_to(OUT) for p in OUT.rglob("*"))
+ps.os.replace = locked
+try:
+    rc, log = run("--reset", "--yes")
+finally:
+    ps.os.replace = real_replace
+check("a file in use: refused, saying so, with nothing deleted",
+      rc == 1 and "nothing was deleted" in log
+      and sorted(p.relative_to(OUT) for p in OUT.rglob("*")) == everything, log[-300:])
+shutil.rmtree = locked
+try:
+    rc, log = run("--reset", "--yes")
+finally:
+    shutil.rmtree = real_rmtree
+check("a folder in use: it says the reset is incomplete, and the tags are untouched",
+      rc == 1 and "incomplete" in log
+      and (OUT / "tags.json").read_text(encoding="utf-8") == before, log[-300:])
+check("the database is still there, so the reset can be run again",
+      (OUT / "scores.sqlite3").exists())
+written = (OUT / "tags.json").stat().st_mtime_ns
+rc, log = run("--reset", "--yes")
+check("and run again, it finishes, never having rewritten the tags",
+      rc == 0 and "Deleted." in log and (OUT / "tags.json").stat().st_mtime_ns == written
+      and (OUT / "tags.json").read_text(encoding="utf-8") == before, log[-300:])
+with open(OUT / "report.csv", encoding="utf-8-sig"):          # as Excel would
+    rc, log = run("--reset", "--yes")
+check("report.csv open elsewhere: Windows refuses and deletes nothing, elsewhere it resets",
+      (rc == 1 and "nothing was deleted" in log) if os.name == "nt" else rc == 0, log[-300:])
+holder = sqlite3.connect(OUT / "scores.sqlite3")
+holder.execute("SELECT COUNT(*) FROM photos").fetchone()
+try:
+    rc, log = run("--reset", "--yes")
+finally:
+    holder.close()
+check("a database really held open: Windows refuses and keeps it, elsewhere it resets",
+      (rc == 1 and "nothing was deleted" in log) if os.name == "nt" else rc == 0, log[-300:])
+check("with the tags there either way",
+      (OUT / "tags.json").read_text(encoding="utf-8") == before)
 
 print("\n=== no tags at all is fine ===")
 (OUT / "tags.json").unlink()

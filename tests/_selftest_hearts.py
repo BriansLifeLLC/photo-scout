@@ -1,7 +1,7 @@
 """
 The heart service: API, abuse handling and persistence.
 
-Runs the real Flask app against a real SQLite file in /tmp. Nothing is mocked
+Runs the real Flask app against a real SQLite file in a temp folder. Nothing is mocked
 except the clock, and only where a test needs to reach across an hour boundary.
 """
 import importlib
@@ -18,9 +18,13 @@ from pathlib import Path
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("hearts")
+_tools.need("flask")
 sys.path.insert(0, str(ROOT / "hearts"))
 
-DB = Path("/tmp/hearts_test/hearts.sqlite3")
+DB = SCRATCH / "hearts_test/hearts.sqlite3"
 shutil.rmtree(DB.parent, ignore_errors=True)
 os.environ["HEARTS_DB"] = str(DB)
 os.environ["HEARTS_ADMIN_TOKEN"] = "test-admin-token"
@@ -232,6 +236,32 @@ print("\n=== health ===")
 r = C.get("/api/hearts/_health")
 check("health check answers 200", r.status_code == 200 and r.json["ok"] is True,
       str(r.json))
+
+print("\n=== a script with a new token every time ===")
+real_total, hearts.TOTAL_WRITE_LIMIT = hearts.TOTAL_WRITE_LIMIT, 25
+sqlite3.connect(DB, isolation_level=None).execute("DELETE FROM actions")
+codes = [C.post(f"/api/hearts/{P1}", headers=V(tok())).status_code for _ in range(40)]
+check("everybody together is limited, however many visitors it claims to be",
+      codes == [200] * 25 + [429] * 15, str(codes.count(200)))
+check("reading the counts still works", C.get("/api/hearts").status_code == 200)
+sqlite3.connect(DB, isolation_level=None).execute("UPDATE actions SET created_at = created_at - 3601")
+check("and an hour later hearts land again",
+      C.post(f"/api/hearts/{P1}", headers=V(tok())).status_code == 200)
+hearts.TOTAL_WRITE_LIMIT = real_total
+check("the default is 1,000 an hour", real_total == 1000, str(real_total))
+
+print("\n=== lookups use an index ===")
+def plan(q):
+    return sqlite3.connect(DB).execute("EXPLAIN QUERY PLAN " + q).fetchone()[3]
+for q in ("SELECT photo_id FROM hearts WHERE voter='x'",
+          "SELECT COUNT(*) FROM hearts WHERE photo_id='x'",
+          "DELETE FROM actions WHERE created_at < 1"):
+    check(q, plan(q).startswith("SEARCH"), plan(q))
+
+print("\n=== an admin token that is not plain ASCII ===")
+check("is refused, not an error",
+      C.get("/api/hearts/top", headers={"X-Admin-Token": "\xe9"}).status_code == 401
+      and C.get("/api/hearts/top", auth=("x", "\u00e9\u2603")).status_code == 401)
 
 print("\n=== a service with no admin token configured is closed, not open ===")
 hearts.ADMIN_TOKEN = ""

@@ -40,12 +40,14 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from playwright.sync_api import sync_playwright
 
 # The suites live in tests/ but import the scripts from the repository root,
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("a11y")
 
 import photo_scout as ps                       # noqa: E402
 import photo_scout_ghost as pg                 # noqa: E402
@@ -60,7 +62,7 @@ def check(label, cond, extra=""):
 # ---------------------------------------------------------------------------
 # The two pages
 # ---------------------------------------------------------------------------
-OUT = Path("/tmp/ps_a11y"); LIB = Path("/tmp/ps_a11y_lib")
+OUT = SCRATCH / "ps_a11y"; LIB = SCRATCH / "ps_a11y_lib"
 for d in (OUT, LIB):
     shutil.rmtree(d, ignore_errors=True)
 OUT.mkdir(parents=True)
@@ -78,7 +80,7 @@ for folder, count in SPEC:
             "photo_id": f"{n:016x}", "verdict": "TOP PICK" if n % 3 == 0 else "STRONG",
             "score": 60 + n, "filename": f"DSC_{n:04d}.NEF", "folder": folder,
             "taken_at": f"2011-06-2{n % 9} 1{n % 6}:00:00",
-            "resolution": "6000 x 4000 - 24.0 MP", "note": "Aesthetic 70 · Technical 60",
+            "resolution": "6000 x 4000 - 24.0 MP", "note": "Aesthetic 70 · Desert terrain",
             "thumb_url": "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
             "preview_url": "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
         })
@@ -88,7 +90,7 @@ GALLERY.write_text(
     "<meta name='viewport' content='width=device-width, initial-scale=1'>"
     "<title>Photo Scout Gallery</title></head>"
     "<body style='margin:0;background:#111'>"
-    + pg.build_gallery_html(items, {}) + "</body></html>", encoding="utf-8")
+    + pg.build_gallery_html(items) + "</body></html>", encoding="utf-8")
 
 # The same gallery inside a hostile theme: the rules a Ghost theme applies to
 # form controls in page content, including the fill color that caused the
@@ -106,7 +108,7 @@ THEMED.write_text(
     "<meta name='viewport' content='width=device-width, initial-scale=1'>"
     "<title>Photo Scout Gallery</title>" + THEME + "</head>"
     "<body style='margin:0;background:#fff'><div class='gh-content'>"
-    + pg.build_gallery_html(items, {}) + "</div></body></html>", encoding="utf-8")
+    + pg.build_gallery_html(items) + "</div></body></html>", encoding="utf-8")
 
 # The local report, from a real scoring run over a small library.
 rng = np.random.default_rng(3)
@@ -125,10 +127,10 @@ for folder, count in SPEC:
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": float(np.clip(5.0 + np.sin(self.n) * .6, 3.9, 6.1)),
-                "nima_raw": float(np.clip(4.9 + np.cos(self.n) * .5, 3.1, 6.2)),
+        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n) * .6, 3.9, 6.1)),
+                "musiq_raw": float(np.clip(4.9 + np.cos(self.n) * .5, 3.1, 6.2)),
                 "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 
@@ -353,6 +355,7 @@ def audit(page, name, tile, shot, bar, dialog, closer):
     page.set_viewport_size({"width": 1400, "height": 950}); page.wait_for_timeout(300)
 
 
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     errors = []

@@ -2,15 +2,17 @@
 
 Contributions are welcome: patches, documentation, and bug reports alike.
 
-Field reports are particularly valuable. Photo Scout is exercised by twenty test
-suites, but a test library is a model of a real one, and models have edges. RAW
+Field reports are particularly valuable. Photo Scout is exercised by twenty-four
+test suites, but a test library is a model of a real one, and models have edges. RAW
 files from a camera the project has not met, a folder structure nobody anticipated,
 an archive an order of magnitude larger than the ones it was built against — those
 are the conditions that turn up the interesting faults, and they are hard to
 manufacture.
 
-By contributing you agree that your work is licensed under the
-**GNU General Public License v3.0 or later**, the same as the rest of the project.
+By contributing you agree that your work is licensed under the **MIT License**,
+the same as the rest of the project. The one exception is `musiq.py`, a port of
+Google Research's MUSIQ: changes to it are under the Apache License 2.0, like the
+rest of that file.
 
 ---
 
@@ -21,7 +23,9 @@ inside `--root`. Not a cache, not a sidecar file, not a thumbnail.
 
 This is not a style preference. People point this tool at decades of irreplaceable
 work, and the promise that it cannot touch that work is the reason they are willing
-to. `tests/_selftest_readonly.py` proves it: it SHA-256 fingerprints every file in
+to. It covers the output folder too: `--out` may not overlap the library, and
+`--reset` removes only the files named in `OUTPUT_DIRS` and `OUTPUT_FILES`, so a new
+output file has to be added there. `tests/_selftest_readonly.py` proves it: it SHA-256 fingerprints every file in
 a test library — contents, size, modification time, and the shape of the tree —
 before and after a full pipeline run, and asserts byte-for-byte identity. Do not
 weaken that test to make a feature fit.
@@ -60,48 +64,56 @@ worse than none, because it looks like protection.
 The suites live in `tests/`. Each is a standalone script rather than a pytest
 module: run it directly and it prints `PASS` or `FAIL` per check and exits non-zero
 if anything failed. They import the scripts from the repository root, so run them
-from anywhere — the path is resolved from the file's own location.
+from anywhere — the path is resolved from the file's own location. Scratch files
+go in a `photo-scout-tests` folder in the system's temp folder (`%TEMP%` on
+Windows, `/tmp` elsewhere), and each suite removes its own when it finishes.
+
+All of them, before opening a pull request, on Windows, macOS or Linux:
 
 ```bash
-pip install playwright numpy pillow flask waitress
-python -m playwright install chromium
-
-# _selftest_worker.py also needs node on PATH, for the optional link-preview
-# Worker. It skips itself when there is none.
-
-python tests/_selftest.py                  # walking, dedup, database, scoring maths
-python tests/_selftest_readonly.py         # proves the library is never modified
+python tests/run_all.py                    # or only some: run_all.py tags ghost
 ```
 
-All of them, before opening a pull request:
+It prints one line per suite, and puts each suite's full output in `test-logs/`.
+What a suite needs but cannot find is named, with how to install it, and only the
+checks that need it are skipped. To run everything:
 
 ```bash
-for t in tests/_selftest*.py; do python "$t" >/dev/null 2>&1 \
-  && echo "PASS $t" || echo "FAIL $t"; done
+pip install -r requirements.txt -r requirements-s3.txt -r hearts/requirements.txt
+pip install playwright
+python -m playwright install chromium      # and ffmpeg and node on PATH
 ```
+
+Two things to know when writing a test, because GitHub runs them on Windows too:
+Windows cannot delete or rename a file that is still open, so close databases and
+images; and say `encoding="utf-8"` when reading or writing text.
 
 | Suite | Covers |
 |---|---|
-| `_selftest.py` | Walking, dedup, the database, reports, scoring maths |
+| `_selftest.py` | Walking, dedup, the database, reports, scoring math, the sharpness check |
 | `_selftest_readonly.py` | Proves the photo library is never modified |
-| `_selftest_video.py` | ffmpeg sampling, timestamp accuracy, still extraction |
+| `_selftest_video.py` | ffmpeg sampling, timestamp accuracy, still extraction, HEIC/HEIF/AVIF stills, Live Photo clips |
 | `_selftest_clip.py` | CLIP API compatibility across transformers versions |
 | `_selftest_lightbox.py` | Preview rendering and the overlay |
 | `_selftest_meta.py` | EXIF dates and times, folder names, search, sorting |
-| `_selftest_strongtop.py` | The shortlist variant against a shared database |
+| `_selftest_strongtop.py` | The `--strong-top` report beside the full one, from a shared database |
 | `_selftest_hidden.py` | `hide_from_photo_scout` folders |
 | `_selftest_minsize.py` | The size floor, and that resolution never moves a score |
+| `_selftest_musiq.py` | The MUSIQ port: its preprocessing, and the real model's scores when its checkpoint is cached |
 | `_selftest_tags.py` | Tag markup, validation, XSS resistance |
 | `_selftest_tags_browser.py` | The tag UI in a real browser |
 | `_selftest_ghost.py` | The Ghost publisher against a mock Admin API |
+| `_selftest_ghost_cleanup.py` | `--ghost-cleanup`: the quarantine and restore scripts, run against a pretend Ghost content folder |
 | `_selftest_hearts.py` | The heart service: API, abuse handling, persistence |
 | `_selftest_hearts_browser.py` | Heart buttons in a browser, including with the service down |
 | `_selftest_folders.py` | Folder grouping, the index and its mosaics, and navigating in a browser |
 | `_selftest_local_folders.py` | The same index in the local report, built on demand as folders open |
 | `_selftest_worker.py` | The optional link-preview Worker, run under Node against real pages |
+| `_selftest_image_worker.py` | The image Worker: every refusal, the pass, Ghost's say, the cache, request signing, and a gallery in a browser |
+| `_selftest_s3.py` | `--s3-upload` against a pretend S3 service: names, headers, republishing, bucket rules, `--s3-check`, and `--s3-delete` in each mode, with its confirmation |
 | `_selftest_a11y.py` | WCAG 2.2 AA on both pages: names, roles, focus, contrast, target size |
 | `_selftest_slideshow.py` | The slideshow on both pages, including on a touchscreen |
-| `_selftest_security.py` | Script-block escaping, the plaintext-HTTP refusal, heart service limits |
+| `_selftest_security.py` | Escaping in the report and the CSV, which file formats are opened, the plaintext-HTTP and redirect refusals, model checksums, heart service limits |
 
 The browser suites are the slowest. They are also the ones that have caught the most.
 
@@ -116,8 +128,10 @@ surprising.
 Found a vulnerability? Do not open a public issue. SECURITY.md says what is in
 scope and where to send it.
 
-`.github/workflows/ci.yml` runs Ruff, Bandit, `pip-audit` and every test suite on
-each push, plus `pip-audit` weekly so a newly published advisory still turns up.
+`.github/workflows/ci.yml` runs Ruff, Bandit, `pip-audit` and every test suite (on
+Linux and on Windows) on each push, and again weekly so a newly published advisory
+still turns up. `pip-audit` checks both what an install resolves to and the version
+floors themselves.
 Run them locally before opening a pull request:
 
 ```bash
@@ -135,18 +149,18 @@ Two rules for patches:
 - **Anything that reaches a browser gets escaped.** File names, folder names and
   tags all originate outside the program. Markup goes through `html.escape`;
   data embedded in a `<script>` block goes through `script_json`; the JavaScript
-  sets `textContent`, never `innerHTML`.
+  sets `textContent`, and `innerHTML` only ever
+  takes fixed strings. The page itself is filled in by `fill_template`, in one
+  pass: never with a chain of `.replace()`, which would search names already
+  written in.
 - **A credential never travels in the clear and never lands in a log.** The
   Admin API key and the heart admin token come from the environment or a flag,
-  and only the length of a key is ever printed.
+  and only the length of a key is ever printed. Requests that carry one go through
+  `open_signed`, which will not follow a redirect to another site.
 
 ---
 
 ## Things that will surprise you
-
-**`photo_scout_strong_top.py` is generated, not written.** `_make_variant.py`
-derives it from `photo_scout.py` by targeted substitution. Edit the parent and
-re-run the generator; a hand-edit will be silently overwritten.
 
 **The slideshow runs at a patched speed under test.** `_selftest_slideshow.py`
 rewrites `SLIDE_MS`, `SLIDE_PRESETS` and `IDLE_MS` in the generated page before
@@ -162,8 +176,9 @@ previews as nothing. `_selftest_worker.py` catches that by clicking every
 folder in a browser and comparing what the page produces with what the Worker
 resolves.
 
-**The scoring defaults are placeholders.** `AESTHETIC_RANGE` and the band cutoffs
-get replaced automatically by calibration on first run. If you are comparing scores
+**The scoring defaults are placeholders.** `AESTHETIC_RANGE_LAION`,
+`AESTHETIC_RANGE_MUSIQ` and the band cutoffs get replaced automatically by
+calibration on first run. If you are comparing scores
 across machines, compare calibrated ones or you are comparing nothing.
 
 ---

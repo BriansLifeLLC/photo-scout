@@ -14,6 +14,9 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("meta")
 import photo_scout as ps
 
 ok = True
@@ -48,12 +51,6 @@ for stamp, want in (("2026-08-24 14:03:22", "14:03"),
     got = ps.pretty_time(stamp)
     check(f"pretty_time({stamp!r}) -> {want!r}", got == want,
           "" if got == want else f"got {got!r}")
-check("both halves join with a separator",
-      ps.pretty_taken("2011-06-28 09:14:00") == "June 28, 2011 \u00b7 09:14",
-      ps.pretty_taken("2011-06-28 09:14:00"))
-check("a dateless photo shows nothing at all", ps.pretty_taken(None) == "")
-check("a timeless photo shows just the date",
-      ps.pretty_taken("2011-06-28") == "June 28, 2011")
 
 print("\n=== dates stripped out of folder names ===")
 for raw, want in (
@@ -94,7 +91,7 @@ def jpeg_with_date(path, iso_dt, size=(600, 400)):
     exif[306] = "2001:01:01 00:00:00"      # DateTime: must be IGNORED in favor of the above
     im.save(path, "JPEG", quality=88, exif=exif)
 
-TMP = Path("/tmp/meta_probe"); shutil.rmtree(TMP, ignore_errors=True); TMP.mkdir()
+TMP = SCRATCH / "meta_probe"; shutil.rmtree(TMP, ignore_errors=True); TMP.mkdir()
 p = TMP / "a.jpg"; jpeg_with_date(p, "2011:06:28 14:03:22")
 check("reads the whole DateTimeOriginal, time included",
       ps._exif_taken(Image.open(p)) == "2011-06-28 14:03:22",
@@ -115,7 +112,7 @@ check("no EXIF yields None", ps._exif_taken(Image.open(plain)) is None)
 check("garbage input yields None rather than raising", ps._exif_taken(b"not an image") is None)
 
 print("\n=== end to end ===")
-LIB = Path("/tmp/meta_lib"); OUT = Path("/tmp/meta_out")
+LIB = SCRATCH / "meta_lib"; OUT = SCRATCH / "meta_out"
 for d in (LIB, OUT):
     shutil.rmtree(d, ignore_errors=True)
 # Every photograph in a folder shares a DATE but has a different TIME, and the
@@ -141,10 +138,10 @@ Image.new("RGB", (900, 600), (90, 90, 90)).save(LIB / "2010-03-12 - Arches" / "N
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
-                "nima_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
+        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
+                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
                 "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 ps.Scorer = FakeScorer
@@ -214,14 +211,14 @@ check("and folder sorting comes before file name",
 print("\n=== the feedback line ===")
 notes = [r["note"] for r in rows]
 check("every note follows the same short shape",
-      all(re.fullmatch(r"Aesthetic \d+ \u00b7 Technical \d+ \u00b7 [^\u00b7]+"
+      all(re.fullmatch(r"Aesthetic \d+ \u00b7 [^\u00b7]+"
                        r"(?: \u00b7 [^\u00b7]+)?", n) for n in notes),
       str([n for n in notes
-           if not re.fullmatch(r"Aesthetic \d+ \u00b7 Technical \d+ \u00b7 [^\u00b7]+"
+           if not re.fullmatch(r"Aesthetic \d+ \u00b7 [^\u00b7]+"
                                r"(?: \u00b7 [^\u00b7]+)?", n)][:2]))
 check("the subject is capitalised",
-      all(n.split(" \u00b7 ")[2][0].isupper() for n in notes),
-      str(sorted({n.split(" \u00b7 ")[2] for n in notes})[:3]))
+      all(n.split(" \u00b7 ")[1][0].isupper() for n in notes),
+      str(sorted({n.split(" \u00b7 ")[1] for n in notes})[:3]))
 check("it is short - the old form ran past 120 characters",
       max(len(n) for n in notes) < 90, str(max(len(n) for n in notes)))
 # What was dropped, and why: the badge, the score and the VIDEO chip already
@@ -232,20 +229,34 @@ for gone in ("aesthetic and clean execution", "squarely on your primary subject"
 
 print("\n--- a named fault survives, and is highlighted")
 check("split_note pulls the fault off the end",
-      ps.split_note("Aesthetic 41 \u00b7 Technical 5 \u00b7 Peaks \u00b7 highlights are blown")
-      == ("Aesthetic 41 \u00b7 Technical 5 \u00b7 Peaks", "highlights are blown"))
+      ps.split_note("Aesthetic 41 \u00b7 Peaks \u00b7 highlights are blown")
+      == ("Aesthetic 41 \u00b7 Peaks", "highlights are blown"))
 check("and leaves a clean note alone",
-      ps.split_note("Aesthetic 78 \u00b7 Technical 70 \u00b7 A portrait")
-      == ("Aesthetic 78 \u00b7 Technical 70 \u00b7 A portrait", ""))
+      ps.split_note("Aesthetic 78 \u00b7 A portrait")
+      == ("Aesthetic 78 \u00b7 A portrait", ""))
 check("a subject label containing a separator is not mistaken for a fault",
-      ps.split_note("Aesthetic 5 \u00b7 Technical 5 \u00b7 Sunset \u00b7 over water")
-      == ("Aesthetic 5 \u00b7 Technical 5 \u00b7 Sunset \u00b7 over water", ""))
+      ps.split_note("Aesthetic 5 \u00b7 Sunset \u00b7 over water")
+      == ("Aesthetic 5 \u00b7 Sunset \u00b7 over water", ""))
 check("None is handled", ps.split_note(None) == ("", ""))
+check("a fault with its evidence in brackets comes off whole",
+      ps.split_note("Aesthetic 71 \u00b7 Peaks \u00b7 possible camera shake (1/15 s at 200 mm)")
+      == ("Aesthetic 71 \u00b7 Peaks", "possible camera shake (1/15 s at 200 mm)"))
 check("the defect rules and their wordings stay in step",
       set(ps.DEFECT_TEXTS) == {t for t, _, _ in ps.DEFECT_RULES})
 check("a soft frame trips exactly one flag",
-      ps.defects(1.0, 0.0, 0.0) == ["looks soft or out of focus"])
-check("a clean frame trips none", ps.defects(9999.0, 0.0, 0.0) == [])
+      ps.defects(0.1, 0.0, 0.0) == ["looks soft or out of focus"])
+check("a clean frame trips none", ps.defects(0.5, 0.0, 0.0) == [])
+check("just above the floor reads slightly soft",
+      ps.defects(0.26, 0.0, 0.0) == ["may be slightly soft"])
+check("motion without camera settings",
+      ps.defects(0.30, 0.0, 0.0, motion=0.45) == ["possible motion blur"])
+check("motion with camera settings",
+      ps.defects(0.30, 0.0, 0.0, motion=0.33, exposure_s=1 / 15, focal_35mm=200)
+      == ["possible camera shake"])
+check("a clearly sharp frame is never called moving",
+      ps.defects(0.45, 0.0, 0.0, motion=0.9) == [])
+check("nor does one not yet measured, or with no edges to judge",
+      ps.defects(None, 0.0, 0.0) == [] and ps.defects(ps.SHARP_UNJUDGED, 0.0, 0.0) == [])
 flagged = [n for n in notes if any(n.endswith(" \u00b7 " + d) for d in ps.DEFECT_TEXTS)]
 if flagged:
     check("a flagged photograph is marked up for highlighting",
@@ -272,7 +283,7 @@ for opt in ("score-desc", "date-asc", "name-asc", "folder-asc"):
     check(f"sort option {opt}", f'value="{opt}"' in h)
 
 print("\n=== in a browser ===")
-from playwright.sync_api import sync_playwright
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     # has_touch makes Chromium report pointer:coarse, which is what the 16px
     # form-field rule keys off - the rule that stops iOS zooming on focus.

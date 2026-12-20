@@ -1,7 +1,6 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 Brian Salisbury and contributors.
-# Part of Photo Scout. This program comes with ABSOLUTELY NO WARRANTY.
-# See the LICENSE file, or <https://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Brian's Life LLC
+# Part of Photo Scout. See the LICENSE file for terms.
 """
 Heart service for a published Photo Scout gallery.
 
@@ -57,6 +56,10 @@ DB_PATH = os.environ.get("HEARTS_DB", "/data/hearts.sqlite3")
 ADMIN_TOKEN = os.environ.get("HEARTS_ADMIN_TOKEN", "")
 # Writes per voter per hour. Generous for a person, restrictive for a script.
 WRITE_LIMIT = int(os.environ.get("HEARTS_WRITE_LIMIT", "60"))
+# Writes per hour from everybody together. A voter is only a token the browser
+# made up, so a script can be a new voter on every request; this is the limit it
+# cannot get around, and what keeps it from filling the disk.
+TOTAL_WRITE_LIMIT = int(os.environ.get("HEARTS_TOTAL_WRITE_LIMIT", "1000"))
 WRITE_WINDOW = 3600
 PORT = int(os.environ.get("HEARTS_PORT", "8091"))
 # Four is deliberate, not a default left unexamined. This runs on a single-core
@@ -65,8 +68,9 @@ PORT = int(os.environ.get("HEARTS_PORT", "8091"))
 # sub-millisecond SQLite read.
 THREADS = int(os.environ.get("HEARTS_THREADS", "4"))
 
-PHOTO_ID = re.compile(r"^[0-9a-f]{16}$")
-TOKEN_OK = re.compile(r"^[A-Za-z0-9-]{16,64}$")
+# Matched with fullmatch: '$' alone also accepts a trailing newline.
+PHOTO_ID = re.compile(r"[0-9a-f]{16}")
+TOKEN_OK = re.compile(r"[A-Za-z0-9-]{16,64}")
 
 SCHEMA_VERSION = 1
 
@@ -100,7 +104,9 @@ CREATE TABLE IF NOT EXISTS hearts (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (photo_id, voter)
 );
-CREATE INDEX IF NOT EXISTS idx_hearts_photo ON hearts(photo_id);
+-- Counting by photograph uses the primary key; this is for "which are mine".
+CREATE INDEX IF NOT EXISTS idx_hearts_voter ON hearts(voter);
+DROP INDEX IF EXISTS idx_hearts_photo;
 
 CREATE TABLE IF NOT EXISTS photos (
     photo_id  TEXT PRIMARY KEY,
@@ -113,6 +119,7 @@ CREATE TABLE IF NOT EXISTS actions (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_actions ON actions(voter, created_at);
+CREATE INDEX IF NOT EXISTS idx_actions_time ON actions(created_at);
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
@@ -197,9 +204,14 @@ def voter_hash() -> str | None:
     sha256(salt + token), so the raw value never reaches disk.
     """
     raw = request.headers.get("X-Heart-Token", "")
-    if not TOKEN_OK.match(raw):
+    if not TOKEN_OK.fullmatch(raw):
         return None
     return hashlib.sha256((salt() + raw).encode()).hexdigest()
+
+
+def token_matches(sent: str) -> bool:
+    # As bytes: compare_digest refuses text that is not plain ASCII.
+    return hmac.compare_digest(sent.encode("utf-8", "replace"), ADMIN_TOKEN.encode())
 
 
 def admin_ok() -> bool:
@@ -210,10 +222,10 @@ def admin_ok() -> bool:
     if not ADMIN_TOKEN:
         return False                     # unset means closed, never open
     sent = request.headers.get("X-Admin-Token", "")
-    if sent and hmac.compare_digest(sent, ADMIN_TOKEN):
+    if sent and token_matches(sent):
         return True
     auth = request.authorization
-    if auth and auth.password and hmac.compare_digest(auth.password, ADMIN_TOKEN):
+    if auth and auth.password and token_matches(auth.password):
         return True
     return False
 
@@ -233,7 +245,7 @@ def admin_required(fn):
 
 def rate_limited(voter: str) -> bool:
     """
-    True when this voter has spent their hourly write budget.
+    True when this voter, or everybody together, has spent the hour's writes.
 
     Rows outside the window are deleted as we go, so the table stays small
     without a separate cleanup job.
@@ -243,7 +255,8 @@ def rate_limited(voter: str) -> bool:
     conn.execute("DELETE FROM actions WHERE created_at < ?", (now - WRITE_WINDOW,))
     n = conn.execute("SELECT COUNT(*) AS c FROM actions WHERE voter=?",
                      (voter,)).fetchone()["c"]
-    if n >= WRITE_LIMIT:
+    total = conn.execute("SELECT COUNT(*) AS c FROM actions").fetchone()["c"]
+    if n >= WRITE_LIMIT or total >= TOTAL_WRITE_LIMIT:
         conn.commit()
         return True
     conn.execute("INSERT INTO actions (voter, created_at) VALUES (?,?)", (voter, now))
@@ -290,7 +303,7 @@ def get_all():
 
 
 def _write(photo_id: str, add: bool):
-    if not PHOTO_ID.match(photo_id or ""):
+    if not PHOTO_ID.fullmatch(photo_id or ""):
         return err("malformed photo_id", 400)
     voter = voter_hash()
     if voter is None:
@@ -370,7 +383,7 @@ def register_photos():
         if not isinstance(item, dict):
             continue
         pid = str(item.get("photo_id", ""))
-        if not PHOTO_ID.match(pid):
+        if not PHOTO_ID.fullmatch(pid):
             continue
         rows.append((pid, str(item.get("rel_path", ""))[:500], now))
     conn = db()
@@ -439,9 +452,9 @@ if __name__ == "__main__":
         init_db()
     except DataDirNotWritable as exc:
         _explain_data_dir(exc)
-        # Exit 0, not 1. The problem needs a human on the host; restarting
-        # forever just buries the explanation under a scrolling log.
-        raise SystemExit(0)
+        # Docker starts it again either way, waiting longer each time up to a
+        # minute, so the service comes up by itself once the folder is fixed.
+        raise SystemExit(1) from None
     if not ADMIN_TOKEN:
         print("WARNING: HEARTS_ADMIN_TOKEN is not set - the admin endpoints "
               "will refuse every request.", flush=True)

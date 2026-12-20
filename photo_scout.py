@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 Brian Salisbury and contributors.
-# Part of Photo Scout. This program comes with ABSOLUTELY NO WARRANTY.
-# See the LICENSE file, or <https://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Brian's Life LLC
+# Part of Photo Scout. See the LICENSE file for terms.
 """
 photo_scout.py - Local, zero-cost quality scoring for a photo and video library.
 
-Scores every photo on three independent axes, then blends them into one quality
-score you can sort and cull by:
+Scores every photo with three models, then blends them into one quality score
+you can sort and cull by:
 
-  1. AESTHETIC  - LAION-Aesthetic V2 (CLIP ViT-L/14 + linear head trained on
+  1. LAION      - LAION-Aesthetic V2 (CLIP ViT-L/14 + linear head trained on
                   human aesthetic ratings). "Would a person call this beautiful?"
-  2. TECHNICAL  - NIMA (Neural Image Assessment) via pyiqa, plus a Laplacian
-                  sharpness check and highlight/shadow clipping check.
-                  "Is this well executed and printable?"
+  2. MUSIQ      - Google's Multi-scale Image Quality Transformer, trained on the
+                  AVA photography-contest ratings. Sees the whole frame at
+                  1024px, so it judges composition and finish, not a thumbnail.
   3. SUBJECT    - CLIP zero-shot match against YOUR subject matter described in
                   plain language (western landscape, desert, mountains, etc.),
                   with a secondary tier for other subjects worth surfacing and a
                   distractor tier that drags down snapshots/test frames.
+
+Then checks for faults the models are soft on: missed focus or motion blur,
+judged on the sharpest parts of the frame, and blown highlights or crushed
+blacks.
 
 Video is handled in the SAME pass as stills: clips are sampled with ffmpeg, each
 frame is scored exactly like a photograph (minus a handicap for compression and
@@ -57,14 +60,18 @@ Usage
   # Rebuild the master report from what has already been scored, without scoring more
   python photo_scout.py --root /path/to/photos --report-only
 
+  # Only the top picks and strong photographs, in a report of their own
+  python photo_scout.py --root /path/to/photos --report-only --strong-top
+
   # Windows paths work the same way, quoted:  --root "D:\\Photos"
 
-See README.md for install steps.
+See INSTALL.md for install steps.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import hashlib
 import html
@@ -76,18 +83,41 @@ import sqlite3
 import sys
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import Iterable, Optional
 
 import numpy as np
 from PIL import Image, ImageFile
+from PIL import features as _pil_features
 
 # Some RAW-embedded JPEGs are slightly truncated; don't let that kill a run.
 ImageFile.LOAD_TRUNCATED_IMAGES = True
-# These are your own large files, not untrusted uploads - lift the decompression guard.
-Image.MAX_IMAGE_PIXELS = None
+# HEIC and HEIF - iPhone photographs, and the .heif/.hif files some Canon, Sony
+# and Fujifilm cameras write - are read through pillow-heif, which requirements.txt
+# installs. 10-bit files are brought down to 8 bits, like everything else here.
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+    HEIF_SUPPORT = True
+except ImportError:
+    HEIF_SUPPORT = False
+# Pillow reads AVIF itself, from 11.3 on.
+AVIF_SUPPORT = bool(_pil_features.check("avif"))
+
+# Pillow picks a decoder by a file's contents, not its name, and knows dozens of
+# formats - including PostScript, which it hands to Ghostscript to run. Only the
+# ones this script claims to read are ever tried. (JPEG includes MPO, the
+# multi-picture JPEG some cameras write.)
+IMAGE_FORMATS = (["JPEG", "PNG", "TIFF", "WEBP"]
+                 + (["HEIF"] if HEIF_SUPPORT else []) + (["AVIF"] if AVIF_SUPPORT else []))
+
+# Pillow's guard against decompression bombs defaults to 89 megapixels, which
+# real panoramas exceed. Raised, not removed: a crafted file claiming billions of
+# pixels still fails as that one image's error instead of exhausting memory.
+# Pillow refuses outright at twice this, so anything up to a gigapixel loads.
+Image.MAX_IMAGE_PIXELS = 500_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -96,11 +126,31 @@ Image.MAX_IMAGE_PIXELS = None
 # descriptions of your own subject matter is the highest-leverage change here.
 # ---------------------------------------------------------------------------
 
-RAW_EXTENSIONS = {".nef", ".nrw", ".cr2", ".cr3", ".arw", ".dng", ".raf", ".orf", ".rw2", ".pef", ".srw"}
-STD_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic"}
+RAW_EXTENSIONS = {
+    ".nef", ".nrw",                  # Nikon
+    ".cr2", ".cr3", ".crw",          # Canon
+    ".arw", ".srf", ".sr2",          # Sony
+    ".raf",                          # Fujifilm
+    ".orf",                          # Olympus, OM System
+    ".rw2",                          # Panasonic
+    ".pef",                          # Pentax
+    ".srw",                          # Samsung
+    ".rwl",                          # Leica
+    ".3fr", ".fff",                  # Hasselblad
+    ".iiq",                          # Phase One
+    ".mrw",                          # Minolta
+    ".kdc", ".dcr",                  # Kodak
+    ".erf",                          # Epson
+    ".mef",                          # Mamiya
+    ".mos",                          # Leaf
+    ".dng",                          # Adobe, and many cameras and phones
+}
+HEIF_EXTENSIONS = {".heic", ".heif", ".hif"}
+STD_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".avif"} | HEIF_EXTENSIONS
 IMAGE_EXTENSIONS = RAW_EXTENSIONS | STD_EXTENSIONS
 
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".mts", ".m2ts", ".wmv", ".mpg", ".mpeg"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".mts", ".m2ts", ".wmv",
+                    ".mpg", ".mpeg", ".mxf", ".3gp", ".mod", ".tod"}
 MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
 # --- Video sampling --------------------------------------------------------
@@ -127,7 +177,7 @@ VIDEO_MAX_SAMPLES = 400          # safety cap per clip (400 x 3s = 20 min of foo
 # against each other untouched and shifts the whole population relative to
 # stills, which is exactly the intent.
 #
-# 6.0 is half a verdict band (the bands sit 12 points apart), and a third of
+# 6.0 is half a verdict band (the bands sit 12 points apart), and less than
 # BLUR_PENALTY - so being video costs less than being out of focus, which is the
 # right ordering.
 VIDEO_FRAME_PENALTY = 6.0
@@ -138,6 +188,13 @@ VIDEO_EXTRACT_MIN_SCORE = 66.0
 VIDEO_EXTRACT_MAX_PER_VIDEO = 12   # keep the best N per clip, after dedup
 VIDEO_EXTRACT_FORMAT = "png"       # png = lossless; use "jpg" to save disk
 
+# An iPhone Live Photo is a still plus a 3-second .mov of the same name beside
+# it. The clip is the still with motion either side, so scoring it only adds
+# near-copies. A .mov this short with a same-named photograph next to it is
+# skipped; set this to 0 to score those clips like any other video.
+LIVE_PHOTO_MAX_SECONDS = 4.0
+LIVE_PHOTO_STILLS = {".heic", ".heif", ".jpg", ".jpeg"}
+
 # Put a folder with this name anywhere in the library and everything inside it,
 # at any depth, is left out of the reports. Nothing is deleted or moved: the
 # photographs stay exactly where they are, and renaming the folder back brings
@@ -145,19 +202,57 @@ VIDEO_EXTRACT_FORMAT = "png"       # png = lossless; use "jpg" to save disk
 HIDE_DIR_NAME = "hide_from_photo_scout"
 
 
+# Folders video editing software fills with preview renders and cached media:
+# temporary files the app recreates whenever it needs them, usually copies of
+# footage that is already in the library, and sometimes in formats ffmpeg
+# cannot read. They are skipped like the folders below, and anything scored
+# from one by an earlier run is left out of the reports. Exact names only - an
+# ordinary folder must never be caught by accident - plus Premiere's per-project
+# preview folders, which are named after the project and end in .PRV.
+EDITOR_CACHE_DIRS = {
+    # Adobe Premiere Pro
+    "adobe premiere pro preview files", "adobe premiere pro video previews",
+    "adobe premiere pro audio previews", "adobe premiere pro auto-save",
+    # Adobe apps generally
+    "media cache files", "media cache", "peak files",
+    # Adobe After Effects
+    "adobe after effects disk cache",
+    # DaVinci Resolve
+    "cacheclip",
+}
+
+
+def is_editor_cache_dir(name: str) -> bool:
+    """True for a folder a video editor keeps its caches in, by name."""
+    n = str(name).strip().lower()
+    return n in EDITOR_CACHE_DIRS or (n.endswith(".prv") and len(n) > 4)
+
+
+def is_apple_double(name: Optional[str]) -> bool:
+    """
+    A macOS metadata file: copying to a drive macOS does not fully understand
+    (exFAT, FAT, a Windows share) leaves a hidden '._' twin beside each file,
+    carrying the same extension but no picture.
+    """
+    return bool(name) and Path(str(name).replace("\\", "/")).name.startswith("._")
+
+
 def is_hidden(path: Optional[str]) -> bool:
     """
-    True when any folder along this path is the hide folder.
+    True when any folder along this path is the hide folder, or a video
+    editor's cache folder.
 
     Checked against the whole path rather than only the parent, so hiding a
     folder hides its subfolders too. Case-insensitive and separator-agnostic:
     Windows says HIDE_FROM_PHOTO_SCOUT and a\\b, other systems say
-    hide_from_photo_scout and /a/b, and both must behave identically.
+    hide_from_photo_scout and /a/b, and both must behave identically. Cache
+    folders are matched against the folders only, never the file's own name.
     """
     if not path:
         return False
     parts = str(path).replace("\\", "/").split("/")
-    return any(part.strip().lower() == HIDE_DIR_NAME for part in parts)
+    return (any(part.strip().lower() == HIDE_DIR_NAME for part in parts)
+            or any(is_editor_cache_dir(part) for part in parts[:-1]))
 
 
 # Folders to skip entirely (sync scratch dirs, previous script output, etc.)
@@ -173,26 +268,34 @@ SKIP_DIR_NAMES = {".tmp.drivedownload", "_photo_scout", "photo_scout", "_to_dele
 # images that get scored as if they were your photographs.
 VENV_SUBDIRS = {"lib", "lib64", "include", "scripts", "bin", "share", "etc"}
 
-# How the three axes combine into the headline number. Must sum to 1.0.
+# How the three models combine into the headline number. Must sum to 1.0.
+#
+# LAION and MUSIQ were weighted from photographers' own picks: across 55 shoots,
+# which frames were published against the rest of the same shoot. The two did
+# about equally well alone and better together, and this mix was among the best.
+# A technical-quality model (NIMA, KonIQ, HyperIQA, LIQE) added nothing on
+# curated work and made portraits worse, so there is no technical axis - focus
+# and exposure faults are caught by DEFECT_RULES instead.
 #
 # Subject weight is deliberately low. CLIP recognizes almost any competent
 # landscape as on-subject, so on a western-landscape library the subject score
 # saturates near 100 (observed median 96.6, p75 99.7) and adds roughly the same
 # constant to every photograph. It still earns its 0.15 by pushing snapshots,
 # test frames and documents down - but it cannot separate one good landscape
-# from another, so the weight belongs on the axis that actually varies.
+# from another, so the weight belongs on the models that actually vary.
 #
-# Raise WEIGHT_SUBJECT toward 0.30 if your library is mixed enough that "is this
-# even the right subject?" is a real question. Lower it further if nearly
-# everything you shoot is already on-subject.
-WEIGHT_AESTHETIC = 0.60
-WEIGHT_TECHNICAL = 0.25
-WEIGHT_SUBJECT = 0.15
+# Raise WEIGHT_SUBJECT_CLIP toward 0.30 if your library is mixed enough that
+# "is this even the right subject?" is a real question. Lower it further if
+# nearly everything you shoot is already on-subject.
+WEIGHT_AESTHETIC_LAION = 0.40
+WEIGHT_AESTHETIC_MUSIQ = 0.45
+WEIGHT_SUBJECT_CLIP = 0.15
 
 # Observed practical range of each raw model output, used to stretch scores to 0-100.
-# LAION-Aesthetic nominally spans 1-10 but real photo libraries cluster in ~4.0-7.5.
-AESTHETIC_RANGE = (4.0, 7.5)
-NIMA_RANGE = (3.8, 6.2)
+# Both nominally span 1-10, but real photo libraries cluster far tighter.
+# Calibration replaces these with the spread of your own library.
+AESTHETIC_RANGE_LAION = (4.0, 7.5)
+AESTHETIC_RANGE_MUSIQ = (3.7, 5.6)
 
 # Near-duplicate detection. Two images whose 64-bit perceptual hashes differ by
 # <= this many bits are treated as the same shot. 0 = only exact matches.
@@ -200,20 +303,51 @@ NIMA_RANGE = (3.8, 6.2)
 # keeping genuinely different compositions apart.
 PHASH_HAMMING_THRESHOLD = 5
 
-# Sharpness floor. Variance-of-Laplacian below this on a 512px-normalized image
-# is almost always motion blur or a missed focus. Applied as a score penalty,
-# not a hard reject, so you can still review them.
-BLUR_VARIANCE_FLOOR = 60.0
-BLUR_PENALTY = 18.0  # points subtracted from the composite
+# Sharpness floor, on the sharpest parts of the frame (see sharpness_map()).
+# Below it, even the best-focused detail in the photograph is soft - usually a
+# missed focus or a blurred exposure. A sharp subject against a soft background,
+# or a clean sky, does not trip it. Applied as a score penalty, not a hard
+# reject, so you can still review them.
+BLUR_SHARP_FLOOR = 0.25
+BLUR_PENALTY = 10.0  # points subtracted from the composite
+# Just above the floor, a photograph is often a little soft but sometimes fine,
+# so it loses fewer points.
+BLUR_SOFT_FLOOR = 0.28
+BLUR_SOFT_PENALTY = 5.0
+
+# Straight-line blur - camera shake, a moving car - keeps detail across the
+# movement, so the sharpest regions can still read sharp. The motion measure
+# (see sharpness_map()) compares how much detail each direction loses; a high
+# value with a not-clearly-sharp frame suggests motion. Camera settings, where
+# the file has them, move the bar: slower than 1 / (35mm focal length) makes
+# shake likely, much faster makes it unlikely. Exposures of MOTION_TRIPOD_S or
+# longer are taken to be on a tripod, so long exposures are judged without them.
+MOTION_MIN = 0.40          # motion measure needed, without camera settings
+MOTION_MIN_SLOW = 0.30     # ... when slower than 1 / focal length
+MOTION_FAST_SHARE = 0.25   # faster than a quarter of 1 / focal length: no note
+MOTION_SHARP_MAX = 0.40    # only frames whose sharpest regions read below this
+MOTION_TRIPOD_S = 1.0
+MOTION_PENALTY = 5.0
 
 # Faults worth naming on the card, as (wording, test, points off). Kept in one
 # place because the score, the note and the report's highlighting all need to
-# agree on which photographs trip which flag.
+# agree on which photographs trip which flag. A photograph not yet measured for
+# sharpness (None), or with no edges to judge (SHARP_UNJUDGED), is never called
+# soft.
+#
+# The blur rules exclude one another, so a soft photograph loses points once.
 DEFECT_RULES = (
-    ("looks soft or out of focus", lambda sharp, hi, lo: sharp < BLUR_VARIANCE_FLOOR,
-     BLUR_PENALTY),
-    ("highlights are blown", lambda sharp, hi, lo: hi > 0.12, 6.0),
-    ("large crushed-black areas", lambda sharp, hi, lo: lo > 0.35, 4.0),
+    ("looks soft or out of focus",
+     lambda m: m.sharp is not None and 0 <= m.sharp < BLUR_SHARP_FLOOR, BLUR_PENALTY),
+    ("possible camera shake",
+     lambda m: motion_suspected(m) and m.shutter_ratio is not None, MOTION_PENALTY),
+    ("possible motion blur",
+     lambda m: motion_suspected(m) and m.shutter_ratio is None, MOTION_PENALTY),
+    ("may be slightly soft",
+     lambda m: (m.sharp is not None and BLUR_SHARP_FLOOR <= m.sharp < BLUR_SOFT_FLOOR
+                and not motion_suspected(m)), BLUR_SOFT_PENALTY),
+    ("highlights are blown", lambda m: m.hi > 0.12, 6.0),
+    ("large crushed-black areas", lambda m: m.lo > 0.35, 4.0),
 )
 DEFECT_TEXTS = tuple(t for t, _, _ in DEFECT_RULES)
 
@@ -273,11 +407,34 @@ VERDICT_BANDS = [
     (54.0, "MAYBE"),
     (0.0, "PASS"),
 ]
+SHORTLIST_VERDICTS = ("TOP PICK", "STRONG")     # shortlist.csv, --strong-top and Ghost
+
+# Floors on the raw aesthetic scores - each model's own rating, roughly 1-10,
+# before any calibration. Calibration grades on a curve: a library's top 5% are
+# TOP PICK however good that library is, so a weak batch would still have its
+# best crowned. A photograph is held one verdict lower - TOP PICK becomes
+# STRONG, STRONG becomes MAYBE - only when it misses the floor of BOTH models,
+# so the top verdicts mean a model rated it well in its own right, and neither
+# model's blind spots can veto a photograph the other rates highly. Without a
+# MUSIQ score, LAION's floor decides alone.
+#
+# Raise a floor to make that verdict stricter, lower it to relax it, or set it
+# to None to leave that model out of it (both None switches the floor off).
+# For scale: a typical personal library centers around 4.5-5.0 on LAION and
+# 4.5 on MUSIQ, and LAION's own "good aesthetics" image sets start at 5, 6 and
+# 6.5. The MUSIQ floors are set to be as strict as LAION's. A change takes
+# effect on the next run of any kind; nothing is rescored.
+TOP_PICK_MIN_AESTHETIC_LAION = 5.4
+TOP_PICK_MIN_AESTHETIC_MUSIQ = 5.25
+STRONG_MIN_AESTHETIC_LAION = 5.0
+STRONG_MIN_AESTHETIC_MUSIQ = 4.9
 
 # Tunables that --calibrate may override, written to calibration.json in the
 # output directory. Delete that file to return to the defaults above.
-CALIBRATABLE = ("AESTHETIC_RANGE", "NIMA_RANGE", "VERDICT_BANDS",
-                "WEIGHT_AESTHETIC", "WEIGHT_TECHNICAL", "WEIGHT_SUBJECT")
+CALIBRATABLE = ("AESTHETIC_RANGE_LAION", "AESTHETIC_RANGE_MUSIQ", "VERDICT_BANDS",
+                "WEIGHT_AESTHETIC_LAION", "WEIGHT_AESTHETIC_MUSIQ", "WEIGHT_SUBJECT_CLIP")
+# The values above as the script sets them, for a library with no calibration.
+SHIPPED = {k: globals()[k] for k in CALIBRATABLE}
 CALIBRATION_FILE = "calibration.json"
 
 # Everything this script produces goes in ONE directory, and by default that
@@ -298,7 +455,8 @@ TAG_MAX_LEN = 40
 # with no angle brackets, quotes or ampersands there is nothing to inject.
 TAG_ALLOWED_RE = re.compile(r"[^A-Za-z0-9 _-]")
 THUMB_SIZE = 400                  # long edge, px, for the review contact sheet
-SCORING_SIZE = 512                # long edge fed to the models (they downsample further)
+SCORING_SIZE = 512                # long edge fed to CLIP (it downsamples further)
+DETAIL_SIZE = 1024                # long edge for MUSIQ and the sharpness check
 
 # --- Practical size floor ---------------------------------------------------
 # This tool judges photographs and video stills. A real library always contains
@@ -338,8 +496,7 @@ LAION_WEIGHTS_URL = (
     "https://github.com/christophschuhmann/improved-aesthetic-predictor/"
     "raw/main/sac%2Blogos%2Bava1-l14-linearMSE.pth"
 )
-# The checkpoint is the one file this script fetches from the internet, and a
-# checkpoint is not inert data - it is loaded into a model. Pinning the digest
+# A checkpoint is not inert data - it is loaded into a model. Pinning the digest
 # means a compromised host, a hijacked repository or a proxy rewriting the
 # response is caught before torch reads a byte of it.
 #
@@ -358,6 +515,13 @@ LAION_WEIGHTS_SHA256 = "21dd590f3ccdc646f0d53120778b296013b096a035a2718c9cb0d511
 # A ceiling on the download, so a redirect to something enormous cannot fill the
 # disk before the digest gets a chance to reject it. The real file is under 4 MB.
 LAION_WEIGHTS_MAX_BYTES = 64 * 1024 * 1024
+# MUSIQ's AVA checkpoint, as Google Research publishes it (Apache 2.0). A plain
+# NumPy archive, read with pickling refused, and pinned like the LAION head.
+# PHOTO_SCOUT_MUSIQ_SHA256 overrides the digest.
+MUSIQ_WEIGHTS_FILE = "musiq_ava_ckpt.npz"
+MUSIQ_WEIGHTS_URL = "https://storage.googleapis.com/gresearch/musiq/ava_ckpt.npz"
+MUSIQ_WEIGHTS_SHA256 = "707f2718e0d546ad9da82ac6190b2989650dc752721de80c563322f59a8c5f37"
+MUSIQ_WEIGHTS_MAX_BYTES = 256 * 1024 * 1024      # the real file is 163 MB
 # https for the real thing; file for the test suite, which verifies the
 # checksum machinery without going near a network.
 DOWNLOAD_SCHEMES = ("https", "file")
@@ -376,8 +540,197 @@ CLIP_EMBED_DIM = 768   # ViT-L/14 projection width; the LAION head's input size
 # Small helpers
 # ---------------------------------------------------------------------------
 
+LOG_DIR = "logs"           # in the output folder: one file per run
+LOGS_KEPT = 20
+_log_file = None
+
+
 def log(msg: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    """One line on the screen, and in this run's log file."""
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    log_only(line)
+
+
+def log_only(text: str) -> None:
+    global _log_file
+    if _log_file is None:
+        return
+    try:
+        _log_file.write(text + "\n")
+        _log_file.flush()          # readable during the run, and after a crash
+    except OSError as exc:         # a full disk, say: not worth stopping a run for
+        _log_file = None
+        print(f"The log file could not be written ({exc}); carrying on without it.")
+
+
+def log_traceback(on_screen: bool) -> None:
+    """The error being handled, in full: always in the log file, on screen if asked."""
+    text = traceback.format_exc().rstrip()
+    log_only(text)
+    if on_screen:
+        print(text, file=sys.stderr, flush=True)
+
+
+def printable_output() -> None:
+    """
+    Windows gives output sent to a file an old encoding with no room for most of
+    the world's scripts. Print what it lacks as an escape, rather than stopping.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
+@contextlib.contextmanager
+def logging_to(folder: Path, argv: list[str]):
+    """Keep a copy of what this run prints, and of whatever stops it."""
+    global _log_file
+    opened = None
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in sorted(folder.glob("photo-scout-*.log"))[:-(LOGS_KEPT - 1)]:
+            old.unlink()
+        path = folder / f"photo-scout-{time.strftime('%Y%m%d-%H%M%S')}.log"
+        _log_file = opened = open(path, "a", encoding="utf-8", errors="backslashreplace")
+        log_only(f"Options: {' '.join(argv)}")
+        log(f"Log:                 {path}")
+    except OSError as exc:
+        log(f"No log file for this run: {exc}")
+    try:
+        yield
+    except Exception:
+        log_traceback(on_screen=False)      # it reaches the screen by itself
+        raise
+    finally:
+        _log_file = None
+        if opened:
+            with contextlib.suppress(OSError):
+                opened.close()
+
+
+# ---------------------------------------------------------------------------
+# What the run is running on, and how long it took
+# ---------------------------------------------------------------------------
+
+def cpu_name() -> str:
+    """
+    The processor's marketing name, e.g. 'AMD Ryzen 9 7950X 16-Core Processor'.
+
+    platform.processor() would be simpler, but on Windows it gives a family
+    and model number ('Intel64 Family 6 Model 151 ...') rather than a name.
+    Each system keeps the name somewhere different; anything unexpected falls
+    back to the architecture rather than failing the run over a label.
+    """
+    import platform
+    name = ""
+    try:
+        if sys.platform == "win32":
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0])
+        elif sys.platform == "darwin":
+            import subprocess
+            name = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                  capture_output=True, text=True, timeout=5).stdout
+        else:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.lower().startswith(("model name", "hardware", "cpu model")):
+                        name = line.split(":", 1)[1]
+                        break
+    except Exception:
+        name = ""
+    name = re.sub(r"\((?:R|TM|tm)\)", "", name)
+    name = " ".join(name.split())
+    return name or platform.machine() or "unknown processor"
+
+
+def describe_device(device: str) -> str:
+    """'GPU - NVIDIA GeForce RTX 4080' or 'CPU - AMD Ryzen 9 7950X ...'."""
+    dev = str(device or "cpu")
+    if dev.startswith("cuda"):
+        try:
+            import torch
+            index = int(dev.split(":", 1)[1]) if ":" in dev else torch.cuda.current_device()
+            return f"GPU - {torch.cuda.get_device_name(index)}"
+        except Exception:
+            return "GPU - CUDA device"
+    if dev.startswith("mps"):
+        return "GPU - Apple Silicon (Metal)"
+    if dev == "cpu":
+        return f"CPU - {cpu_name()}"
+    return dev
+
+
+def format_duration(seconds: float) -> str:
+    """'7.2 s', '18 s', '16 min 54 s', '1 h 46 min 51 s'."""
+    if seconds < 10:
+        return f"{seconds:.1f} s"
+    total = int(round(seconds))
+    h, rest = divmod(total, 3600)
+    m, s = divmod(rest, 60)
+    if h:
+        return f"{h} h {m} min {s} s"
+    if m:
+        return f"{m} min {s} s"
+    return f"{s} s"
+
+
+class RunSummary:
+    """
+    Times each stage of a run and prints what ran on what, and for how long,
+    at the end - or at Ctrl+C, with the time so far.
+    """
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.device = None        # set when the models load, e.g. 'GPU - ...'
+        self.idle = None          # why no models were loaded, when they weren't
+        self.stages = []          # [label, seconds, note]
+        self.scored = 0           # images scored, counting each video frame
+        self.scoring_secs = 0.0   # time spent scoring them, models already loaded
+
+    def stage(self, label: str):
+        """Time a stage: `with RUN.stage("Reports"): ...`"""
+        run = self
+
+        class _Stage:
+            def __enter__(self):
+                self.t = time.monotonic()
+                self.entry = [label, 0.0, ""]
+                run.stages.append(self.entry)
+                return self.entry
+
+            def __exit__(self, *exc):
+                self.entry[1] = time.monotonic() - self.t
+                return False
+        return _Stage()
+
+    def drop(self, label: str) -> None:
+        """Leave a stage out of the summary - it turned out to have nothing to do."""
+        self.stages = [st for st in self.stages if st[0] != label]
+
+    def log(self, stopped: bool = False) -> None:
+        total = time.monotonic() - self.started
+        rule = "-" * 60
+        log(rule)
+        head = "Stopped early." if stopped else "Done."
+        log(f"{head} Running on: {self.device}" if self.device
+            else f"{head} No models loaded{f' - {self.idle}' if self.idle else ''}.")
+        log(f"Total runtime: {format_duration(total)}" + (" (stopped early)" if stopped else ""))
+        for label, secs, note in self.stages:
+            log(f"  {label:<14}{format_duration(secs):>16}" + (f"   {note}" if note else ""))
+        log(rule)
+
+
+RUN = RunSummary()
+
+
+def open_image(source) -> Image.Image:
+    """Image.open(), limited to IMAGE_FORMATS."""
+    return Image.open(source, formats=IMAGE_FORMATS)
 
 
 def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
@@ -388,12 +741,57 @@ def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-class ChecksumMismatch(RuntimeError):
+class ModelUnavailable(RuntimeError):
+    """A model could not be downloaded or verified, so scoring cannot start."""
+
+
+class ChecksumMismatch(ModelUnavailable):
     pass
 
 
+def model_cache_dir() -> Path:
+    return Path.home() / ".cache" / "photo_scout"
+
+
+def musiq_weights(cache_dir: Optional[Path] = None) -> Path:
+    """
+    MUSIQ's checkpoint, verified in full before it is read.
+
+    A copy that fails the check is discarded and fetched again; a second
+    failure stops MUSIQ from loading at all.
+    """
+    cache_dir = cache_dir or model_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / MUSIQ_WEIGHTS_FILE
+    want = os.environ.get("PHOTO_SCOUT_MUSIQ_SHA256") or MUSIQ_WEIGHTS_SHA256
+    if path.exists() and sha256_file(path) != want:
+        log("The cached MUSIQ checkpoint does not match its expected checksum - "
+            "discarding and fetching again")
+        path.unlink()
+    if not path.exists():
+        log("Downloading the MUSIQ checkpoint (~165 MB, one time)")
+        download_verified(MUSIQ_WEIGHTS_URL, path, want, MUSIQ_WEIGHTS_MAX_BYTES,
+                          timeout=300, override="PHOTO_SCOUT_MUSIQ_SHA256")
+    return path
+
+
+def load_musiq_model(device: str, cache_dir: Optional[Path] = None):
+    """MUSIQ, ready to score, or None (with the reason logged) if it cannot load."""
+    try:
+        import musiq
+        log("Loading MUSIQ (AVA)")
+        return musiq.load_musiq(musiq_weights(cache_dir), device)
+    except ChecksumMismatch as exc:
+        log(f"MUSIQ was not loaded: its checkpoint failed verification.\n{exc}")
+    except Exception as exc:
+        log(f"Could not load MUSIQ ({exc}).")
+    log("Continuing without MUSIQ: scores lean on LAION alone until it loads.")
+    return None
+
+
 def download_verified(url: str, dest: Path, expected_sha256: str,
-                      max_bytes: int, timeout: int = 120) -> None:
+                      max_bytes: int, timeout: int = 120,
+                      override: str = "PHOTO_SCOUT_LAION_SHA256") -> None:
     """
     Fetch a file and refuse to keep it unless its digest matches.
 
@@ -401,6 +799,7 @@ def download_verified(url: str, dest: Path, expected_sha256: str,
     never be left behind looking like a good one. Nothing lands at `dest` that
     has not already been verified.
     """
+    import http.client
     import urllib.request
 
     scheme = urllib.parse.urlsplit(url).scheme
@@ -434,8 +833,10 @@ def download_verified(url: str, dest: Path, expected_sha256: str,
                 f"The file was discarded. Either the download was corrupted, or "
                 f"what is being served is not what this script was written "
                 f"against. If upstream has legitimately republished it, set "
-                f"PHOTO_SCOUT_LAION_SHA256 to the new digest.")
+                f"{override} to the new digest.")
         tmp.replace(dest)
+    except (OSError, http.client.HTTPException) as exc:
+        raise ModelUnavailable(f"could not download {url}\n  {exc}") from exc
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -471,7 +872,7 @@ def hamming64(a: int, b: int) -> int:
 # STAGE 1 - Image loading. RAW files are decoded read-only.
 # ---------------------------------------------------------------------------
 
-def _exif_taken(img_or_bytes) -> Optional[str]:
+def _exif_taken(img) -> Optional[str]:
     """
     Capture timestamp as 'YYYY-MM-DD HH:MM:SS', or 'YYYY-MM-DD' when the camera
     recorded no usable clock time, or None when there is no date at all.
@@ -484,12 +885,7 @@ def _exif_taken(img_or_bytes) -> Optional[str]:
     sensible place to put it.
     """
     try:
-        if isinstance(img_or_bytes, (bytes, bytearray)):
-            import io as _io
-            probe = Image.open(_io.BytesIO(img_or_bytes))
-        else:
-            probe = img_or_bytes
-        exif = probe.getexif()
+        exif = img.getexif()
         if not exif:
             return None
         # 0x8769 is the Exif sub-IFD, where the interesting timestamps live.
@@ -533,8 +929,7 @@ _MONTHS = ("January", "February", "March", "April", "May", "June", "July",
 def pretty_date(stamp: Optional[str]) -> str:
     """
     '2026-08-24 14:03:22' -> 'August 24, 2026'. Empty string for anything
-    unusable. Accepts a bare date too, so rows scored before capture times were
-    recorded still render.
+    unusable. Accepts a bare date too, for cameras that record no clock time.
     """
     if not stamp or len(stamp) < 10:
         return ""
@@ -565,17 +960,71 @@ def pretty_time(stamp: Optional[str]) -> str:
         return ""
 
 
-def pretty_taken(stamp: Optional[str]) -> str:
-    """'August 24, 2026 · 14:03', dropping whichever half is missing."""
-    date, time = pretty_date(stamp), pretty_time(stamp)
-    if date and time:
-        return f"{date} · {time}"
-    return date or ""
+def _exif_shot(img) -> tuple[Optional[float], Optional[float]]:
+    """
+    Exposure time in seconds and the 35mm-equivalent focal length, or None for
+    either one the camera did not record. Only the equivalent focal length is
+    used: the real one says nothing about shake without knowing the sensor size.
+    """
+    try:
+        sub = img.getexif().get_ifd(0x8769)
+    except Exception:
+        return None, None
+
+    def num(v):
+        try:
+            v = float(v[0] if isinstance(v, (tuple, list)) else v)
+        except (TypeError, ValueError, ZeroDivisionError, IndexError):
+            return None
+        return v if v > 0 else None
+    return num(sub.get(0x829A)), num(sub.get(0xA405))   # ExposureTime, FocalLengthIn35mmFilm
 
 
-def defects(sharpness: float, clip_hi: float, clip_lo: float) -> list[str]:
+@dataclass
+class Measures:
+    """What DEFECT_RULES test. shutter_ratio is exposure x 35mm focal length."""
+    sharp: Optional[float]
+    hi: float
+    lo: float
+    motion: Optional[float] = None
+    exposure_s: Optional[float] = None
+    shutter_ratio: Optional[float] = None
+
+
+def measures(sharpness, clip_hi, clip_lo, motion=None, exposure_s=None,
+             focal_35mm=None) -> Measures:
+    ratio = exposure_s * focal_35mm if exposure_s and focal_35mm else None
+    return Measures(sharpness, clip_hi, clip_lo, motion, exposure_s, ratio)
+
+
+def motion_suspected(m: Measures) -> bool:
+    """Directional blur on a frame that is not clearly sharp (see MOTION_MIN)."""
+    if m.motion is None or m.sharp is None or not BLUR_SHARP_FLOOR <= m.sharp < MOTION_SHARP_MAX:
+        return False
+    bar = MOTION_MIN
+    if m.shutter_ratio is not None and (m.exposure_s or 0) < MOTION_TRIPOD_S:
+        if m.shutter_ratio > 1:
+            bar = MOTION_MIN_SLOW
+        elif m.shutter_ratio < MOTION_FAST_SHARE:
+            return False
+    return m.motion >= bar
+
+
+def defects(sharpness: Optional[float], clip_hi: float, clip_lo: float,
+            motion: Optional[float] = None, exposure_s: Optional[float] = None,
+            focal_35mm: Optional[float] = None) -> list[str]:
     """Which quality flags a photograph trips, in order of seriousness."""
-    return [t for t, test, _ in DEFECT_RULES if test(sharpness, clip_hi, clip_lo)]
+    m = measures(sharpness, clip_hi, clip_lo, motion, exposure_s, focal_35mm)
+    return [t for t, test, _ in DEFECT_RULES if test(m)]
+
+
+def shutter_text(exposure_s: float, focal_35mm: float) -> str:
+    """'1/15 s at 200 mm' - the settings behind a camera-shake note."""
+    if exposure_s < 1:
+        speed = f"1/{round(1 / exposure_s)} s"
+    else:
+        speed = f"{exposure_s:g} s"
+    return f"{speed} at {focal_35mm:.0f} mm"
 
 
 def split_note(note: Optional[str]) -> tuple[str, str]:
@@ -587,8 +1036,10 @@ def split_note(note: Optional[str]) -> tuple[str, str]:
     """
     note = note or ""
     for text in DEFECT_TEXTS:
-        if note.endswith(NOTE_SEP + text):
-            return note[: -len(NOTE_SEP + text)], text
+        # A fault may carry its evidence in brackets: "possible camera shake (1/15 s at 200 mm)".
+        m = re.search(re.escape(NOTE_SEP + text) + r"( \([^()]*\))?$", note)
+        if m:
+            return note[: m.start()], m.group(0)[len(NOTE_SEP):]
     return note, ""
 
 
@@ -693,7 +1144,7 @@ def read_dimensions(path: Path) -> Optional[tuple[int, int]]:
         return None
     try:
         # Image.open parses the header only; .load() is what would decode.
-        with Image.open(path) as im:
+        with open_image(path) as im:
             return im.size
     except Exception:
         return None
@@ -748,6 +1199,7 @@ def load_image(path: Path, max_edge: int = SCORING_SIZE) -> Image.Image:
     suffix = path.suffix.lower()
 
     taken = None
+    shot = (None, None)
     if suffix in RAW_EXTENSIONS:
         import rawpy  # imported lazily so non-RAW users don't need libraw
 
@@ -757,11 +1209,11 @@ def load_image(path: Path, max_edge: int = SCORING_SIZE) -> Image.Image:
                 thumb = raw.extract_thumb()
                 if thumb.format == rawpy.ThumbFormat.JPEG:
                     import io
-                    img = Image.open(io.BytesIO(thumb.data))
+                    img = open_image(io.BytesIO(thumb.data))
                     img.load()
                     # The camera's embedded preview carries the full EXIF block,
                     # so the capture date comes free with the decode we already do.
-                    taken = _exif_taken(thumb.data)
+                    taken, shot = _exif_taken(img), _exif_shot(img)
                 elif thumb.format == rawpy.ThumbFormat.BITMAP:
                     img = Image.fromarray(thumb.data)
             except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError, AttributeError):
@@ -777,9 +1229,9 @@ def load_image(path: Path, max_edge: int = SCORING_SIZE) -> Image.Image:
                 )
                 img = Image.fromarray(rgb)
     else:
-        img = Image.open(path)
+        img = open_image(path)
         img.load()
-        taken = _exif_taken(img)
+        taken, shot = _exif_taken(img), _exif_shot(img)
 
     img = img.convert("RGB")
 
@@ -801,6 +1253,7 @@ def load_image(path: Path, max_edge: int = SCORING_SIZE) -> Image.Image:
         img.thumbnail((max_edge, max_edge), Image.LANCZOS)
     # Carried on the image so callers get it without a second decode.
     img.info["psc_taken"] = taken
+    img.info["psc_shot"] = shot
     img.info["psc_native"] = native
     return img
 
@@ -967,13 +1420,13 @@ def sample_video_frames(video: Path, work_dir: Path,
 
     cmd = [
         "ffmpeg", "-v", "error", "-nostdin",
-        "-i", str(video),
+        "-i", os.path.abspath(video),
         "-vf", f"fps=1/{every},scale='min({PREVIEW_SIZE},iw)':-2",
         "-frames:v", str(max_samples),
         "-q:v", "3",
-        str(work_dir / "f_%05d.jpg"),
+        "f_%05d.jpg",           # run from work_dir, so a % in its own path is not a pattern
     ]
-    subprocess.run(cmd, capture_output=True, timeout=3600, check=True)
+    subprocess.run(cmd, capture_output=True, timeout=3600, check=True, cwd=work_dir)
 
     frames = []
     for jpg in sorted(work_dir.glob("f_*.jpg")):
@@ -1015,7 +1468,8 @@ def _grab_scoring_frame(video: Path, ts: float, dest: Path) -> bool:
         subprocess.run(
             ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(video),
              "-ss", f"{ts:.3f}", "-frames:v", "1",
-             "-vf", f"scale='min({PREVIEW_SIZE},iw)':-2", "-q:v", "3", str(dest)],
+             "-vf", f"scale='min({PREVIEW_SIZE},iw)':-2", "-q:v", "3",
+             "-update", "1", str(dest)],
             capture_output=True, timeout=600, check=True,
         )
         return dest.exists() and dest.stat().st_size > 0
@@ -1039,7 +1493,7 @@ def extract_still(video: Path, ts: float, dest: Path) -> bool:
     fine = ts - pre
     cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y",
            "-ss", f"{pre:.3f}", "-i", str(video), "-ss", f"{fine:.3f}",
-           "-frames:v", "1"]
+           "-frames:v", "1", "-update", "1"]    # -update: the name is a name, not a pattern
     if dest.suffix.lower() in (".jpg", ".jpeg"):
         cmd += ["-q:v", "1"]
     cmd.append(str(dest))
@@ -1075,6 +1529,84 @@ def sharpness_variance(img: Image.Image) -> float:
         + g[1:-1, :-2] + g[1:-1, 2:]
     )
     return float(lap.var())
+
+
+SHARP_TILE = 32            # px, on the DETAIL_SIZE canvas
+SHARP_FLAT_ABS = 0.0015    # coarse gradient (0-1 scale) below which a tile is flat
+SHARP_FLAT_REL = 0.3       # ... or below this share of the frame's busiest tiles
+SHARP_TOP_SHARE = 0.05     # the sharpest 5% of textured tiles decide
+SHARP_UNJUDGED = -1.0      # stored when a frame has no edges to judge
+SHARP_MIN_TEXTURED = 0.03  # under this share of textured tiles there is too little to judge
+
+
+def _gaussian_blur(g: np.ndarray, sigma: float) -> np.ndarray:
+    r = max(1, int(np.ceil(3 * sigma)))
+    k = np.exp(-np.arange(-r, r + 1, dtype=np.float32) ** 2 / (2 * sigma ** 2))
+    k /= k.sum()
+    p = np.pad(g, r, mode="edge")
+    h, w = g.shape
+    rows = sum(k[i] * p[:, i:i + w] for i in range(2 * r + 1))
+    return sum(k[i] * rows[i:i + h] for i in range(2 * r + 1))
+
+
+def _tile_means(m: np.ndarray, t: int) -> np.ndarray:
+    h, w = (m.shape[0] // t) * t, (m.shape[1] // t) * t
+    return m[:h, :w].reshape(h // t, t, w // t, t).mean(axis=(1, 3))
+
+
+def _directional_energy(g: np.ndarray) -> np.ndarray:
+    """|derivative| along 0, 45, 90 and 135 degrees, shape (4, H-2, W-2)."""
+    return np.stack([np.abs(g[1:-1, 2:] - g[1:-1, :-2]) / 2,
+                     np.abs(g[2:, 2:] - g[:-2, :-2]) / (2 * np.sqrt(2)),
+                     np.abs(g[2:, 1:-1] - g[:-2, 1:-1]) / 2,
+                     np.abs(g[2:, :-2] - g[:-2, 2:]) / (2 * np.sqrt(2))])
+
+
+def sharpness_map(img: Image.Image) -> tuple[Optional[float], Optional[float]]:
+    """
+    (sharpest regions, motion measure); either is None when there is nothing
+    to judge.
+
+    Sharpest regions: each 32px tile is blurred slightly and the detail it loses
+    is measured: sharp edges lose a lot, edges that were already soft lose
+    little. The ratio ignores contrast, so a dim night scene is judged like a
+    bright one. Flat tiles - clear sky, still water, a dark background - carry
+    no edges and are left out, and only the sharpest few tiles count, so a sharp
+    subject against a soft background reads as sharp. A frame that is almost
+    all flat (under SHARP_MIN_TEXTURED) is not judged at all.
+
+    Motion measure, about 0-1: on those sharpest tiles, how unevenly the four
+    directions lose detail. Motion blur leaves detail across the movement but
+    not along it, so one direction has little left to lose. Natural scenes are
+    somewhat uneven too, which is why it is only used on frames that are not
+    clearly sharp.
+
+    Expects the DETAIL_SIZE canvas; anything larger is brought down to it.
+    """
+    g = img.convert("L")
+    if max(g.size) > DETAIL_SIZE:
+        g = g.copy()
+        g.thumbnail((DETAIL_SIZE, DETAIL_SIZE), Image.LANCZOS)
+    a = np.asarray(g, dtype=np.float32) / 255.0
+    if min(a.shape) < SHARP_TILE + 2:
+        return None, None
+    fine = np.stack([_tile_means(d, SHARP_TILE) for d in _directional_energy(a)])
+    soft = np.stack([_tile_means(d, SHARP_TILE)
+                     for d in _directional_energy(_gaussian_blur(a, 1.0))])
+    coarse = _tile_means(_directional_energy(_gaussian_blur(a, 2.0)).mean(0), SHARP_TILE)
+    floor = max(SHARP_FLAT_ABS, SHARP_FLAT_REL * float(np.quantile(coarse, 0.95)))
+    textured = coarse > floor
+    if textured.sum() < 3 or textured.mean() < SHARP_MIN_TEXTURED:
+        return None, None
+    f1, f2 = fine.mean(0), soft.mean(0)
+    lost = 1.0 - f2 / np.maximum(f1, 1e-6)
+    ranked = np.sort(lost[textured])[::-1]
+    k = max(3, int(np.ceil(SHARP_TOP_SHARE * ranked.size)))
+    sharp = float(ranked[:k].mean())
+    top = textured & (lost >= ranked[k - 1])
+    by_dir = 1.0 - soft[:, top].sum(1) / np.maximum(fine[:, top].sum(1), 1e-9)
+    motion = float((by_dir.max() - by_dir.min()) / max(float(by_dir.max()), 1e-6))
+    return sharp, motion
 
 
 def clipping_fraction(img: Image.Image) -> tuple[float, float]:
@@ -1114,8 +1646,8 @@ def check_torchvision_compat() -> None:
     which points at CLIP and says nothing about the real cause. Detect it here,
     before any model loading, and say precisely what to do.
 
-    torchvision is optional for this script: transformers falls back to PIL for
-    image preprocessing when it is absent. Only pyiqa (NIMA) truly needs it.
+    This script does not need torchvision: transformers falls back to PIL for
+    image preprocessing when it is absent.
     """
     import importlib.util
     if importlib.util.find_spec("torchvision") is None:
@@ -1137,15 +1669,13 @@ def check_torchvision_compat() -> None:
             f"torchvision bundles compiled operators tied to one exact torch build,\n"
             f"so the two must be installed as a matched pair.\n\n"
             f"This script does NOT need torchvision - transformers uses PIL instead.\n"
-            f"Only the optional NIMA model requires it. Quickest fix, which leaves\n"
-            f"your torch install completely untouched:\n\n"
-            f"    pip uninstall -y torchvision\n"
-            f"    python photo_scout.py --root /path/to/photos --no-nima ...\n\n"
-            f"To keep NIMA instead, install the torchvision matching your torch\n"
-            f"(torchvision 0.X pairs with torch 2.(X-15): 0.26 with 2.11, 0.27 with\n"
-            f"2.12, 0.28 with 2.13) using --no-deps so torch is not replaced:\n\n"
-            f"    pip install --no-deps --force-reinstall \"torchvision==0.26.*\" \\\n"
-            f"        --index-url https://download.pytorch.org/whl/cu128\n"
+            f"The fix leaves your torch install completely untouched:\n\n"
+            f"    pip uninstall -y torchvision\n\n"
+            f"If something else you use needs torchvision, install the one matching\n"
+            f"your torch (torchvision 0.X pairs with torch 2.(X-15): 0.28 with 2.13,\n"
+            f"0.29 with 2.14) using --no-deps so torch is not replaced:\n\n"
+            f"    pip install --no-deps --force-reinstall \"torchvision==0.29.*\" \\\n"
+            f"        --index-url https://download.pytorch.org/whl/cu130\n"
         )
 
 
@@ -1235,28 +1765,26 @@ class Scorer:
       the expensive part of the pipeline runs once per photo, not twice.
     - The LAION head is a small MLP (768 -> 1024 -> 128 -> 64 -> 16 -> 1)
       trained to regress human aesthetic ratings.
-    - NIMA comes from pyiqa and is optional (--no-nima skips it).
+    - MUSIQ is a separate transformer that reads the whole frame at 1024px
+      (--no-musiq skips it).
     """
 
-    def __init__(self, device: Optional[str] = None, use_nima: bool = True, cache_dir: Optional[Path] = None):
+    def __init__(self, device: Optional[str] = None, use_musiq: bool = True,
+                 cache_dir: Optional[Path] = None):
         import torch
         from transformers import CLIPModel, CLIPProcessor
 
         self.torch = torch
-        if device:
-            self.device = device
-        elif torch.cuda.is_available():
-            self.device = "cuda"
-        else:
-            self.device = "cpu"
+        self.device = pick_device(device)
         built_with = getattr(torch.version, "cuda", None)
         log(f"Torch {torch.__version__} (built against CUDA {built_with or 'none - CPU-only wheel'})")
-        log(f"Torch device: {self.device}")
+        RUN.device = describe_device(self.device)
+        log(f"Running on: {RUN.device}")
         if self.device == "cpu":
             if built_with is None:
                 log("  This is a CPU-only build of PyTorch, so the GPU cannot be used")
                 log("  regardless of what hardware you have. Scoring still works at")
-                log("  roughly 1-2s per photo. See README section 4 to switch builds.")
+                log("  roughly 1-3s per photo. See INSTALL.md to switch builds.")
             else:
                 log("  PyTorch has CUDA support but no usable GPU was found - check")
                 log("  your NVIDIA driver with `nvidia-smi`. Running on CPU for now.")
@@ -1267,13 +1795,17 @@ class Scorer:
         # loading behaves - so the version this was tested against is the
         # version it loads. Hugging Face caches by revision, so an existing
         # cache is reused rather than re-downloaded.
-        self.clip = CLIPModel.from_pretrained(
-            CLIP_MODEL_ID, revision=CLIP_MODEL_REVISION).to(self.device).eval()
-        self.clip_proc = CLIPProcessor.from_pretrained(
-            CLIP_MODEL_ID, revision=CLIP_MODEL_REVISION)
+        try:
+            self.clip = CLIPModel.from_pretrained(
+                CLIP_MODEL_ID, revision=CLIP_MODEL_REVISION).to(self.device).eval()
+            self.clip_proc = CLIPProcessor.from_pretrained(
+                CLIP_MODEL_ID, revision=CLIP_MODEL_REVISION)
+        except OSError as exc:          # what transformers raises for a failed download
+            raise ModelUnavailable(
+                f"could not load {CLIP_MODEL_ID} from Hugging Face\n  {exc}") from exc
 
         self.aesthetic_head = self._load_laion_head(cache_dir)
-        self.nima = self._load_nima() if use_nima else None
+        self.musiq = load_musiq_model(self.device, cache_dir) if use_musiq else None
 
         # Pre-compute the text embeddings once. They never change during a run.
         self.prompt_labels: list[str] = []
@@ -1298,15 +1830,12 @@ class Scorer:
         import torch
         import torch.nn as nn
 
-        cache_dir = cache_dir or (Path.home() / ".cache" / "photo_scout")
+        cache_dir = cache_dir or model_cache_dir()
         cache_dir.mkdir(parents=True, exist_ok=True)
         weights_path = cache_dir / "laion_aesthetic_l14_linearMSE.pth"
 
         want = os.environ.get("PHOTO_SCOUT_LAION_SHA256") or LAION_WEIGHTS_SHA256
 
-        # A copy cached before this check existed is unverified, so it gets the
-        # same treatment as a fresh one: check it, and fetch again if it fails.
-        # The second failure is the one worth listening to.
         if weights_path.exists() and sha256_file(weights_path) != want:
             log("The cached LAION-Aesthetic weights do not match their expected "
                 "checksum - discarding and fetching again")
@@ -1328,21 +1857,11 @@ class Scorer:
         head.load_state_dict(normalise_head_state_dict(state))
         return head.to(self.device).eval()
 
-    def _load_nima(self):
-        try:
-            import pyiqa
-        except ImportError:
-            log("pyiqa not installed - skipping NIMA. Technical score will use "
-                "sharpness/clipping only. Install with: pip install pyiqa")
-            return None
-        try:
-            log("Loading NIMA (pyiqa)")
-            return pyiqa.create_metric("nima", device=self.device)
-        except Exception as exc:
-            log(f"Could not load NIMA ({exc}) - continuing without it.")
-            return None
-
-    def score(self, img: Image.Image) -> dict:
+    def score(self, img: Image.Image, detail: Optional[Image.Image] = None) -> dict:
+        """
+        Every model's raw output for one photograph. `img` is the SCORING_SIZE
+        canvas CLIP sees; `detail`, the DETAIL_SIZE one MUSIQ reads.
+        """
         torch = self.torch
         out: dict = {}
 
@@ -1352,7 +1871,7 @@ class Scorer:
             feats_n = feats / feats.norm(dim=-1, keepdim=True)
 
             # --- Aesthetic -------------------------------------------------
-            out["aesthetic_raw"] = float(self.aesthetic_head(feats_n.float()).item())
+            out["laion_raw"] = float(self.aesthetic_head(feats_n.float()).item())
 
             # --- Subject match ---------------------------------------------
             # Cosine similarities, temperature-scaled into a distribution.
@@ -1384,15 +1903,22 @@ class Scorer:
             out["subject_label"] = best_label
             out["subject_tier"] = best_tier
 
-            # --- NIMA technical ---------------------------------------------
-            if self.nima is not None:
-                arr = np.asarray(img, dtype=np.float32) / 255.0
-                t = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
-                out["nima_raw"] = float(self.nima(t).item())
-            else:
-                out["nima_raw"] = None
-
+        out["musiq_raw"] = musiq_score(self.musiq, detail if detail is not None else img)
         return out
+
+
+def pick_device(device: Optional[str] = None) -> str:
+    import torch
+    if device:
+        return device
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def musiq_score(model, img: Image.Image) -> Optional[float]:
+    """MUSIQ's 1-10 rating of the image as given, or None without the model."""
+    if model is None:
+        return None
+    return float(model.score(np.asarray(img.convert("RGB"))))
 
 
 # ---------------------------------------------------------------------------
@@ -1408,12 +1934,16 @@ class PhotoResult:
     mtime: float
     size: int
     phash: int = 0
-    aesthetic_raw: Optional[float] = None
-    nima_raw: Optional[float] = None
+    laion_raw: Optional[float] = None
+    musiq_raw: Optional[float] = None
     subject_score: float = 0.0
     subject_label: str = ""
     subject_tier: str = ""
     sharpness: float = 0.0
+    sharp_regions: Optional[float] = None
+    motion_aniso: Optional[float] = None
+    exposure_s: Optional[float] = None     # from the camera, where recorded
+    focal_35mm: Optional[float] = None
     clip_hi: float = 0.0
     clip_lo: float = 0.0
     composite: float = 0.0
@@ -1434,20 +1964,19 @@ class PhotoResult:
 
 
 def compose(res: PhotoResult) -> None:
-    """Blend the axes into the headline score, apply penalties, write the sentence."""
-    aes = rescale(res.aesthetic_raw, *AESTHETIC_RANGE)
-
-    if res.nima_raw is not None:
-        tech = rescale(res.nima_raw, *NIMA_RANGE)
+    """Blend the models into the headline score, apply penalties, write the sentence."""
+    laion = rescale(res.laion_raw, *AESTHETIC_RANGE_LAION)
+    if res.musiq_raw is not None:
+        musiq = rescale(res.musiq_raw, *AESTHETIC_RANGE_MUSIQ)
+        aes = ((WEIGHT_AESTHETIC_LAION * laion + WEIGHT_AESTHETIC_MUSIQ * musiq)
+               / (WEIGHT_AESTHETIC_LAION + WEIGHT_AESTHETIC_MUSIQ))
     else:
-        # No NIMA available: derive a technical proxy from sharpness alone.
-        tech = float(np.clip(np.log1p(res.sharpness) / np.log1p(800.0) * 100.0, 0, 100))
+        # Without MUSIQ, LAION carries the aesthetic share alone.
+        aes = laion
+    score = (1.0 - WEIGHT_SUBJECT_CLIP) * aes + WEIGHT_SUBJECT_CLIP * res.subject_score
 
-    score = (WEIGHT_AESTHETIC * aes
-             + WEIGHT_TECHNICAL * tech
-             + WEIGHT_SUBJECT * res.subject_score)
-
-    problems = defects(res.sharpness, res.clip_hi, res.clip_lo)
+    problems = defects(res.sharp_regions, res.clip_hi, res.clip_lo,
+                       res.motion_aniso, res.exposure_s, res.focal_35mm)
     for text, _, penalty in DEFECT_RULES:
         if text in problems:
             score -= penalty
@@ -1456,18 +1985,41 @@ def compose(res: PhotoResult) -> None:
 
     res.composite = float(np.clip(score, 0.0, 100.0))
     res.verdict = verdict_for(res.composite)
+    apply_floors(res)
 
     # --- the line under the thumbnail -----------------------------------
-    # Two axis scores, what the subject matcher saw, and any defect. Nothing
-    # else: the verdict is already in the badge, the composite in the number
-    # beside it, and a frame's timestamp in the VIDEO badge, so restating them
-    # here just made every card read the same as every other one.
+    # The aesthetic score, what the subject matcher saw, and any defect.
+    # Nothing else: the verdict is already in the badge, the composite in the
+    # number beside it, and a frame's timestamp in the VIDEO badge, so restating
+    # them here just made every card read the same as every other one.
     label = res.subject_label or "no clear subject"
-    bits = [f"Aesthetic {aes:.0f}", f"Technical {tech:.0f}",
-            label[0].upper() + label[1:]]
+    bits = [f"Aesthetic {aes:.0f}", label[0].upper() + label[1:]]
     if problems:
-        bits.append(problems[0])
+        flag = problems[0]
+        if flag == "possible camera shake":
+            flag += f" ({shutter_text(res.exposure_s, res.focal_35mm)})"
+        bits.append(flag)
     res.note = NOTE_SEP.join(bits)
+
+
+def clears_floor(res: PhotoResult, laion_floor: Optional[float],
+                 musiq_floor: Optional[float]) -> bool:
+    """True when either model rates the photograph at or above its floor."""
+    checks = [(v, f) for v, f in ((res.laion_raw, laion_floor), (res.musiq_raw, musiq_floor))
+              if v is not None and f is not None]
+    return not checks or any(v >= f for v, f in checks)
+
+
+def apply_floors(res: PhotoResult) -> None:
+    """Hold the verdict when the photograph misses both models' floors."""
+    if res.laion_raw is None:
+        return
+    if res.verdict == "TOP PICK" and not clears_floor(
+            res, TOP_PICK_MIN_AESTHETIC_LAION, TOP_PICK_MIN_AESTHETIC_MUSIQ):
+        res.verdict = "STRONG"
+    if res.verdict == "STRONG" and not clears_floor(
+            res, STRONG_MIN_AESTHETIC_LAION, STRONG_MIN_AESTHETIC_MUSIQ):
+        res.verdict = "MAYBE"
 
 
 # ---------------------------------------------------------------------------
@@ -1476,7 +2028,7 @@ def compose(res: PhotoResult) -> None:
 # The raw model outputs are stored in the database, so the composite score, the
 # verdict and the feedback sentence can all be rebuilt WITHOUT re-running any
 # models. That makes retuning a seconds-long operation instead of an hours-long
-# one, which matters: the default AESTHETIC_RANGE and band cutoffs are guesses
+# one, which matters: the default AESTHETIC_RANGE_LAION and band cutoffs are guesses
 # made before seeing anybody's photographs, and they will usually be wrong.
 # ---------------------------------------------------------------------------
 
@@ -1561,14 +2113,16 @@ def apply_calibration(cal: dict) -> None:
             continue
         if key == "VERDICT_BANDS":
             g[key] = [(float(t), str(l)) for t, l in value]
-        elif key.endswith("_RANGE"):
+        elif key.startswith("AESTHETIC_RANGE_"):
             g[key] = (float(value[0]), float(value[1]))
         else:
             g[key] = float(value)
 
 
 def load_calibration(out_dir: Path) -> Optional[dict]:
+    """Apply this library's calibration, or the script's own values if it has none."""
     path = out_dir / CALIBRATION_FILE
+    apply_calibration(SHIPPED)
     if not path.exists():
         return None
     try:
@@ -1577,9 +2131,9 @@ def load_calibration(out_dir: Path) -> Optional[dict]:
         log(f"Ignoring unreadable {CALIBRATION_FILE}: {exc}")
         return None
     apply_calibration(cal)
-    ar, nr = AESTHETIC_RANGE, NIMA_RANGE
-    log(f"Using calibration from {path.name}: aesthetic {ar[0]:.2f}-{ar[1]:.2f}, "
-        f"nima {nr[0]:.2f}-{nr[1]:.2f}, "
+    ar, mr = AESTHETIC_RANGE_LAION, AESTHETIC_RANGE_MUSIQ
+    log(f"Using calibration from {path.name}: LAION {ar[0]:.2f}-{ar[1]:.2f}, "
+        f"MUSIQ {mr[0]:.2f}-{mr[1]:.2f}, "
         f"bands {[f'{t:.0f}' for t, _ in VERDICT_BANDS[:-1]]}")
     return cal
 
@@ -1589,12 +2143,14 @@ def result_from_row(row) -> PhotoResult:
     res = PhotoResult(
         path=row["path"], rel_path=row["rel_path"] or "", folder=row["folder"] or "",
         filename=row["filename"] or "", mtime=row["mtime"] or 0.0, size=row["size"] or 0,
-        aesthetic_raw=row["aesthetic_raw"], nima_raw=row["nima_raw"],
+        laion_raw=row["laion_raw"], musiq_raw=row["musiq_raw"],
         subject_score=row["subject_score"] or 0.0,
         subject_label=row["subject_label"] or "", subject_tier=row["subject_tier"] or "",
-        sharpness=row["sharpness"] or 0.0,
+        sharpness=row["sharpness"] or 0.0, sharp_regions=row["sharp_regions"],
+        motion_aniso=row["motion_aniso"], exposure_s=row["exposure_s"],
+        focal_35mm=row["focal_35mm"],
         clip_hi=row["clip_hi"] or 0.0, clip_lo=row["clip_lo"] or 0.0,
-        taken_at=row["taken_at"] if "taken_at" in row.keys() else None,
+        taken_at=row["taken_at"],
         source_type=row["source_type"] or "photo",
         source_video=row["source_video"], timestamp_s=row["timestamp_s"],
         extracted_path=row["extracted_path"], dup_of=row["dup_of"],
@@ -1603,15 +2159,20 @@ def result_from_row(row) -> PhotoResult:
     return res
 
 
-def run_recompute(cache: "Cache") -> int:
-    """Rebuild composite / verdict / note for every cached row. Seconds, not hours."""
-    rows = [r for r in cache.all_rows() if not r["error"] and r["aesthetic_raw"] is not None]
+def run_regrade(cache: "Cache", quiet: bool = False) -> int:
+    """
+    Redo every score, verdict and card text from the stored results with the
+    settings in force now. Arithmetic only - well under a second for a
+    library of thousands - so every run does it.
+    """
+    rows = [r for r in cache.all_rows() if not r["error"] and r["laion_raw"] is not None]
     for row in rows:
         res = result_from_row(row)
         compose(res)
         cache.update_scores(res.path, res.composite, res.verdict, res.note)
     cache.commit()
-    log(f"Recomputed scores for {len(rows)} cached rows (no models loaded)")
+    if not quiet:
+        log(f"Regraded {len(rows)} photographs from their stored results (no models loaded)")
     return len(rows)
 
 
@@ -1641,14 +2202,14 @@ def run_calibrate(cache: "Cache", out_dir: Path) -> Optional[dict]:
     0-100 restores the discrimination that assumption throws away.
     """
     rows = [r for r in cache.all_rows()
-            if not r["error"] and not r["dup_of"] and r["aesthetic_raw"] is not None]
+            if not r["error"] and not r["dup_of"] and r["laion_raw"] is not None]
     if len(rows) < 30:
-        log(f"Only {len(rows)} scored keepers - need at least 30 to calibrate. "
-            f"Score more folders first.")
+        log(f"Only {len(rows)} scored photographs - too few to fit a curve "
+            f"(it needs 30). Score more folders first.")
         return None
 
-    aes = sorted(r["aesthetic_raw"] for r in rows)
-    nima = sorted(r["nima_raw"] for r in rows if r["nima_raw"] is not None)
+    aes = sorted(r["laion_raw"] for r in rows)
+    musiq = sorted(r["musiq_raw"] for r in rows if r["musiq_raw"] is not None)
 
     def spread(values: list) -> list:
         """
@@ -1667,18 +2228,18 @@ def run_calibrate(cache: "Cache", out_dir: Path) -> Optional[dict]:
                 f"to {lo:.2f}-{hi:.2f} so scores stay meaningful")
         return [lo, hi]
 
-    cal: dict = {"AESTHETIC_RANGE": spread(aes)}
-    if len(nima) >= 30:
-        cal["NIMA_RANGE"] = spread(nima)
+    cal: dict = {"AESTHETIC_RANGE_LAION": spread(aes)}
+    if len(musiq) >= 30:
+        cal["AESTHETIC_RANGE_MUSIQ"] = spread(musiq)
 
     log(f"Calibrating on {len(rows)} keepers")
-    log(f"  aesthetic: was {AESTHETIC_RANGE[0]:.2f}-{AESTHETIC_RANGE[1]:.2f}, "
+    log(f"  LAION: was {AESTHETIC_RANGE_LAION[0]:.2f}-{AESTHETIC_RANGE_LAION[1]:.2f}, "
         f"observed {aes[0]:.2f}-{aes[-1]:.2f}, "
-        f"now {cal['AESTHETIC_RANGE'][0]:.2f}-{cal['AESTHETIC_RANGE'][1]:.2f}")
-    if "NIMA_RANGE" in cal:
-        log(f"  technical: was {NIMA_RANGE[0]:.2f}-{NIMA_RANGE[1]:.2f}, "
-            f"observed {nima[0]:.2f}-{nima[-1]:.2f}, "
-            f"now {cal['NIMA_RANGE'][0]:.2f}-{cal['NIMA_RANGE'][1]:.2f}")
+        f"now {cal['AESTHETIC_RANGE_LAION'][0]:.2f}-{cal['AESTHETIC_RANGE_LAION'][1]:.2f}")
+    if "AESTHETIC_RANGE_MUSIQ" in cal:
+        log(f"  MUSIQ: was {AESTHETIC_RANGE_MUSIQ[0]:.2f}-{AESTHETIC_RANGE_MUSIQ[1]:.2f}, "
+            f"observed {musiq[0]:.2f}-{musiq[-1]:.2f}, "
+            f"now {cal['AESTHETIC_RANGE_MUSIQ'][0]:.2f}-{cal['AESTHETIC_RANGE_MUSIQ'][1]:.2f}")
 
     # Apply the new ranges, then read off band cutoffs from the resulting spread.
     apply_calibration(cal)
@@ -1707,8 +2268,8 @@ def run_calibrate(cache: "Cache", out_dir: Path) -> Optional[dict]:
             "Photo Scout's scoring scale, fitted to THIS library. Written",
             "automatically - you should not need to edit it by hand.",
             "",
-            "AESTHETIC_RANGE / NIMA_RANGE: the low and high raw values the two",
-            "  models actually produce on your photographs. The shipped defaults",
+            "AESTHETIC_RANGE_LAION / AESTHETIC_RANGE_MUSIQ: the low and high raw values LAION and",
+            "  MUSIQ actually produce on your photographs. The shipped defaults",
             "  are guesses; on a real library they are usually too wide, which",
             "  squashes every score into the middle and can yield no TOP PICKs",
             "  at all. These map the real spread onto 0-100.",
@@ -1742,7 +2303,7 @@ def auto_calibrate(cache: "Cache", out_dir: Path, previous: Optional[dict]) -> b
     """
     Re-fit the scale automatically at the end of a scoring run, when it matters.
 
-    Runs if there is no calibration yet, or if the number of scored keepers has
+    Runs if there is no calibration yet, if the number of scored keepers has
     moved by more than AUTO_CALIBRATE_GROWTH since the last fit - which is the
     case that actually bites: bands fitted to 200 photos are wrong once 3,500
     are in the database.
@@ -1768,7 +2329,7 @@ def auto_calibrate(cache: "Cache", out_dir: Path, previous: Optional[dict]) -> b
 
     if run_calibrate(cache, out_dir) is None:
         return False
-    run_recompute(cache)
+    run_regrade(cache)
     return True
 
 
@@ -1786,12 +2347,16 @@ CREATE TABLE IF NOT EXISTS photos (
     size          INTEGER,
     phash         TEXT,          -- 16-char hex; SQLite INTEGER is signed 64-bit
                                  -- and a dhash can exceed its positive range
-    aesthetic_raw REAL,
-    nima_raw      REAL,
+    laion_raw     REAL,
+    musiq_raw     REAL,
     subject_score REAL,
     subject_label TEXT,
     subject_tier  TEXT,
     sharpness     REAL,
+    sharp_regions REAL,
+    motion_aniso  REAL,
+    exposure_s    REAL,
+    focal_35mm    REAL,
     clip_hi       REAL,
     clip_lo       REAL,
     composite     REAL,
@@ -1810,29 +2375,22 @@ CREATE TABLE IF NOT EXISTS photos (
 );
 """
 
-# Indexes are created only AFTER migrations run. An index can reference a column
-# added by a migration, and on a pre-existing table CREATE TABLE IF NOT EXISTS is
-# a no-op - so building indexes first would fail on any older database.
 SCHEMA_INDEXES = """
 CREATE INDEX IF NOT EXISTS idx_folder    ON photos(folder);
 CREATE INDEX IF NOT EXISTS idx_composite ON photos(composite DESC);
 CREATE INDEX IF NOT EXISTS idx_source    ON photos(source_type);
 """
 
-# Columns added after the first release. Existing databases are upgraded in
-# place so a library already scored with v1 keeps every result.
-MIGRATIONS = [
-    ("source_type", "TEXT DEFAULT 'photo'"),
-    ("source_video", "TEXT"),
-    ("timestamp_s", "REAL"),
-    ("extracted_path", "TEXT"),
-    ("taken_at", "TEXT"),
-    # NULL on every row scored before this column existed, which reads as
-    # "resolution unknown". Nothing rejects an unknown, so an old database keeps
-    # showing everything it already had until a --force rescore fills them in.
-    ("width", "INTEGER"),
-    ("height", "INTEGER"),
-]
+# Clip lengths, kept so a Live Photo clip that is skipped on every run is
+# measured once rather than on every run.
+DURATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS clip_durations (
+    path     TEXT PRIMARY KEY,
+    mtime    REAL,
+    size     INTEGER,
+    duration REAL
+);
+"""
 
 
 class Cache:
@@ -1840,18 +2398,12 @@ class Cache:
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
-        self._migrate()
+        self.conn.executescript(DURATION_SCHEMA)
         self.conn.executescript(SCHEMA_INDEXES)
         self.conn.commit()
 
-    def _migrate(self) -> None:
-        existing = {r["name"] for r in self.conn.execute("PRAGMA table_info(photos)")}
-        for col, decl in MIGRATIONS:
-            if col not in existing:
-                log(f"Upgrading database: adding column '{col}'")
-                self.conn.execute(f"ALTER TABLE photos ADD COLUMN {col} {decl}")
-        self.conn.execute(
-            "UPDATE photos SET source_type = 'photo' WHERE source_type IS NULL")
+    def close(self) -> None:
+        self.conn.close()
 
     def already_done(self, path: str, mtime: float, size: int) -> bool:
         row = self.conn.execute(
@@ -1865,30 +2417,33 @@ class Cache:
     def upsert(self, r: PhotoResult) -> None:
         self.conn.execute(
             """INSERT INTO photos
-               (path, rel_path, folder, filename, mtime, size, phash, aesthetic_raw,
-                nima_raw, subject_score, subject_label, subject_tier, sharpness,
-                clip_hi, clip_lo, composite, verdict, note, dup_of, error, scored_at,
-                source_type, source_video, timestamp_s, extracted_path, taken_at,
-                width, height)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               (path, rel_path, folder, filename, mtime, size, phash, laion_raw,
+                musiq_raw, subject_score, subject_label, subject_tier, sharpness,
+                sharp_regions, clip_hi, clip_lo, composite, verdict, note, dup_of, error,
+                scored_at, source_type, source_video, timestamp_s, extracted_path,
+                taken_at, width, height, motion_aniso, exposure_s, focal_35mm)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(path) DO UPDATE SET
                  mtime=excluded.mtime, size=excluded.size, phash=excluded.phash,
-                 aesthetic_raw=excluded.aesthetic_raw, nima_raw=excluded.nima_raw,
+                 laion_raw=excluded.laion_raw, musiq_raw=excluded.musiq_raw,
                  subject_score=excluded.subject_score, subject_label=excluded.subject_label,
                  subject_tier=excluded.subject_tier, sharpness=excluded.sharpness,
+                 sharp_regions=excluded.sharp_regions,
                  clip_hi=excluded.clip_hi, clip_lo=excluded.clip_lo,
                  composite=excluded.composite, verdict=excluded.verdict, note=excluded.note,
                  dup_of=excluded.dup_of, error=excluded.error, scored_at=excluded.scored_at,
                  source_type=excluded.source_type, source_video=excluded.source_video,
                  timestamp_s=excluded.timestamp_s, taken_at=excluded.taken_at,
-                 width=excluded.width, height=excluded.height
+                 width=excluded.width, height=excluded.height,
+                 motion_aniso=excluded.motion_aniso, exposure_s=excluded.exposure_s,
+                 focal_35mm=excluded.focal_35mm
             """,
             (r.path, r.rel_path, r.folder, r.filename, r.mtime, r.size, f"{r.phash:016x}",
-             r.aesthetic_raw, r.nima_raw, r.subject_score, r.subject_label, r.subject_tier,
-             r.sharpness, r.clip_hi, r.clip_lo, r.composite, r.verdict, r.note,
+             r.laion_raw, r.musiq_raw, r.subject_score, r.subject_label, r.subject_tier,
+             r.sharpness, r.sharp_regions, r.clip_hi, r.clip_lo, r.composite, r.verdict, r.note,
              r.dup_of, r.error, time.time(),
              r.source_type, r.source_video, r.timestamp_s, r.extracted_path,
-             r.taken_at, r.width, r.height),
+             r.taken_at, r.width, r.height, r.motion_aniso, r.exposure_s, r.focal_35mm),
         )
 
     def forget(self, path: str) -> int:
@@ -1908,6 +2463,20 @@ class Cache:
             (video_path, video_path))
         return cur.rowcount
 
+    def clip_duration(self, path: Path, st: os.stat_result) -> Optional[float]:
+        """A clip's length in seconds, measured once per version of the file."""
+        row = self.conn.execute(
+            "SELECT mtime, size, duration FROM clip_durations WHERE path = ?",
+            (str(path),)).fetchone()
+        if row and abs(row["mtime"] - st.st_mtime) < 1.0 and row["size"] == st.st_size:
+            return row["duration"]
+        duration = probe_duration(path)
+        if duration is not None:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO clip_durations (path, mtime, size, duration) "
+                "VALUES (?,?,?,?)", (str(path), st.st_mtime, st.st_size, duration))
+        return duration
+
     def commit(self):
         self.conn.commit()
 
@@ -1923,6 +2492,13 @@ class Cache:
                 "SELECT path, phash, composite FROM photos WHERE error IS NULL AND phash IS NOT NULL"
             )
         ]
+
+    def clear_dups(self) -> None:
+        self.conn.execute("UPDATE photos SET dup_of = NULL WHERE dup_of IS NOT NULL")
+
+    def has_dups(self) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM photos WHERE dup_of IS NOT NULL LIMIT 1").fetchone() is not None
 
     def set_dup(self, path: str, dup_of: Optional[str]) -> None:
         self.conn.execute("UPDATE photos SET dup_of = ? WHERE path = ?", (dup_of, path))
@@ -1940,15 +2516,15 @@ class Cache:
         """Scored, non-duplicate, error-free rows - the pool calibration fits to."""
         return self.conn.execute(
             "SELECT COUNT(*) FROM photos "
-            "WHERE error IS NULL AND dup_of IS NULL AND aesthetic_raw IS NOT NULL"
+            "WHERE error IS NULL AND dup_of IS NULL AND laion_raw IS NOT NULL"
         ).fetchone()[0]
 
-    def frames_already_scored(self, video_path: str) -> int:
-        """How many sampled frames of this clip are already in the database."""
+    def clip_done(self, video_path: str, mtime: float, size: int) -> bool:
+        """Whether this version of the clip already has scored frames."""
         return self.conn.execute(
-            "SELECT COUNT(*) FROM photos WHERE source_video = ? AND error IS NULL",
-            (video_path,),
-        ).fetchone()[0]
+            "SELECT 1 FROM photos WHERE source_video = ? AND error IS NULL "
+            "AND ABS(mtime - ?) < 1.0 AND size = ? LIMIT 1",
+            (video_path, mtime, size)).fetchone() is not None
 
     def extraction_candidates(self) -> list[sqlite3.Row]:
         """Surviving (non-duplicate) video frames that scored well enough to export."""
@@ -1971,6 +2547,7 @@ def iter_media(root: Path, only_folder: Optional[str], include_video: bool = Tru
     wanted = MEDIA_EXTENSIONS if include_video else IMAGE_EXTENSIONS
     base = root / only_folder if only_folder else root
     warned_venv = False
+    apple_double = 0
     for dirpath, dirnames, filenames in os.walk(base):
         # A directory holding pyvenv.cfg is the root of a Python virtual
         # environment. Prune its machinery but keep walking everything else -
@@ -1992,9 +2569,13 @@ def iter_media(root: Path, only_folder: Optional[str], include_video: bool = Tru
         if hidden:
             for d in hidden:
                 log(f"Hidden:    skipping {Path(dirpath) / d} and everything in it")
+        for d in dirnames:
+            if is_editor_cache_dir(d):
+                log(f"Skipped:   {Path(dirpath) / d} (video editor cache)")
         dirnames[:] = [d for d in dirnames
                        if d.lower() not in SKIP_DIR_NAMES
-                       and d.strip().lower() != HIDE_DIR_NAME]
+                       and d.strip().lower() != HIDE_DIR_NAME
+                       and not is_editor_cache_dir(d)]
         # Folders in a fixed order, as files already are. os.walk hands them
         # over in whatever order the filesystem stores them, which differs
         # between machines, so without this a run's progress - and anything
@@ -2002,7 +2583,13 @@ def iter_media(root: Path, only_folder: Optional[str], include_video: bool = Tru
         dirnames.sort()
         for name in sorted(filenames):
             if Path(name).suffix.lower() in wanted:
+                if is_apple_double(name):
+                    apple_double += 1
+                    continue
                 yield Path(dirpath) / name
+    if apple_double:
+        log(f"Skipped:   {apple_double} macOS metadata file(s) named '._...' - "
+            "not photographs")
 
 
 def is_video(path: Path) -> bool:
@@ -2037,8 +2624,9 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     Run every measurement on one decoded image and write its derivatives.
 
     `img` arrives at PREVIEW_SIZE so the lightbox has something worth looking at.
-    Scoring happens on a SCORING_SIZE copy, which keeps every measurement
-    identical to what it would be without previews enabled.
+    CLIP scores a SCORING_SIZE copy; MUSIQ and the sharpness check read a
+    DETAIL_SIZE one. Both are made here, so every measurement is the same with
+    or without previews.
     """
     if want_preview:
         make_preview(img, out_dir / "previews" / thumb_name(res.path))
@@ -2050,9 +2638,9 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     # SCORING_SIZE - so that how many pixels a file happens to contain cannot
     # move its score. That is a policy, not an accident:
     #
-    #   * NIMA is handed these pixels directly and its output shifts with input
+    #   * MUSIQ is handed pixels directly and its output shifts with input
     #     size, so a 45 MP body would quietly out-score a 12 MP one on identical
-    #     scenes.
+    #     scenes. It gets its own, larger canvas below, fixed the same way.
     #   * Laplacian variance is scale-sensitive by nature: measure the same
     #     photograph at two sizes and you get two "sharpness" figures.
     #   * CLIP resizes to 224 internally and was already immune.
@@ -2063,10 +2651,6 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     # keep judging what they are actually good at - composition, light, blur,
     # exposure, subject.
     #
-    # The downscale path is byte-for-byte what earlier versions did, so scores
-    # in an existing database do not shift. The upscale branch is new and only
-    # ever runs on images smaller than the canvas; anything reaching here has
-    # already cleared MIN_IMAGE_EDGE, so it is at most a couple of percent.
     scoring = img
     if max(img.size) > SCORING_SIZE:
         scoring = img.copy()
@@ -2085,14 +2669,32 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     taken = img.info.get("psc_taken")
     if taken:
         res.taken_at = taken
+    res.exposure_s, res.focal_35mm = img.info.get("psc_shot") or (None, None)
     native = img.info.get("psc_native")
     if native and not res.width:
         res.width, res.height = int(native[0]), int(native[1])
+    detail = detail_canvas(img)
     res.phash = perceptual_hash(scoring)
     res.sharpness = sharpness_variance(scoring)
+    res.sharp_regions, res.motion_aniso = measure_sharp_map(detail)
     res.clip_hi, res.clip_lo = clipping_fraction(scoring)
-    res.__dict__.update(scorer.score(scoring))
+    res.__dict__.update(scorer.score(scoring, detail))
     compose(res)
+
+
+def detail_canvas(img: Image.Image) -> Image.Image:
+    """The image at exactly DETAIL_SIZE on its long side, for MUSIQ and sharpness."""
+    if max(img.size) == DETAIL_SIZE:
+        return img
+    f = DETAIL_SIZE / float(max(img.size))
+    return img.resize((max(1, round(img.width * f)), max(1, round(img.height * f))),
+                      Image.LANCZOS)
+
+
+def measure_sharp_map(detail: Image.Image) -> tuple[float, float]:
+    """sharpness_map() as stored: SHARP_UNJUDGED for both when there is nothing to judge."""
+    v, motion = sharpness_map(detail)
+    return (SHARP_UNJUDGED, SHARP_UNJUDGED) if v is None else (v, motion)
 
 
 def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
@@ -2102,42 +2704,65 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
     videos = [p for p in paths if is_video(p)]
     log(f"Found {len(stills)} images and {len(videos)} videos under {args.folder or root}")
 
+    unreadable = [p for p in stills
+                  if (p.suffix.lower() in HEIF_EXTENSIONS and not HEIF_SUPPORT)
+                  or (p.suffix.lower() == ".avif" and not AVIF_SUPPORT)]
+    if unreadable:
+        log(f"Skipped {len(unreadable)} HEIC, HEIF or AVIF images: this Python is "
+            f"missing what reads them. Run: pip install -r requirements.txt")
+        skip = set(unreadable)
+        paths = [p for p in paths if p not in skip]
+        stills = [p for p in stills if p not in skip]
+
     if videos and not have_ffmpeg():
         log("ffmpeg/ffprobe not found on PATH - skipping video. "
             "Install from https://ffmpeg.org/download.html to enable it.")
-        videos = []
+        paths, videos = stills, []
 
-    min_edge = getattr(args, "min_edge", MIN_IMAGE_EDGE)
+    live_stills = {(p.parent, p.stem.lower()) for p in stills
+                   if p.suffix.lower() in LIVE_PHOTO_STILLS}
+    live_clips = 0
+
+    min_edge = args.min_edge
 
     todo = []
     too_small = 0
     for p in paths:
-        if p in videos or not is_video(p):
-            try:
-                st = p.stat()
-            except OSError as exc:
-                log(f"  cannot stat {p}: {exc}")
+        try:
+            st = p.stat()
+        except OSError as exc:
+            log(f"  cannot stat {p}: {exc}")
+            continue
+        # The size floor is checked BEFORE the resume cache, and on every
+        # run, so raising or lowering --min-edge takes effect immediately
+        # instead of only for files that happen to be new. A header read is
+        # a fraction of a millisecond, which is why it can afford to be
+        # unconditional. Videos are probed later, in the scoring loop, where
+        # the ffprobe call is already being paid for.
+        if (is_video(p) and LIVE_PHOTO_MAX_SECONDS > 0
+                and p.suffix.lower() == ".mov"
+                and (p.parent, p.stem.lower()) in live_stills):
+            duration = cache.clip_duration(p, st)
+            if duration is not None and duration <= LIVE_PHOTO_MAX_SECONDS:
+                live_clips += 1
+                cache.forget_video(str(p))
                 continue
-            # The size floor is checked BEFORE the resume cache, and on every
-            # run, so raising or lowering --min-edge takes effect immediately
-            # instead of only for files that happen to be new. A header read is
-            # a fraction of a millisecond, which is why it can afford to be
-            # unconditional. Videos are probed later, in the scoring loop, where
-            # the ffprobe call is already being paid for.
-            if not is_video(p) and below_size_floor(read_dimensions(p), min_edge):
-                too_small += 1
-                # A previous run with a lower floor may have scored it. Drop
-                # that row, or it would haunt the report indefinitely.
-                if cache.forget(str(p)):
-                    cache.commit()
-                continue
-            if not args.force and cache.already_done(str(p), st.st_mtime, st.st_size):
-                continue
-            # A video is "done" if we already have frames for it and it hasn't changed.
-            if is_video(p) and not args.force and cache.frames_already_scored(str(p)) > 0:
-                continue
-            todo.append((p, st))
+        if not is_video(p) and below_size_floor(read_dimensions(p), min_edge):
+            too_small += 1
+            # A previous run with a lower floor may have scored it. Drop
+            # that row, or it would haunt the report indefinitely.
+            if cache.forget(str(p)):
+                cache.commit()
+            continue
+        done = cache.clip_done if is_video(p) else cache.already_done
+        if not args.rescore and done(str(p), st.st_mtime, st.st_size):
+            continue
+        todo.append((p, st))
 
+    cache.commit()
+    if live_clips:
+        log(f"Skipped {live_clips} Live Photo clips - the photograph beside each one "
+            f"is scored instead. Set LIVE_PHOTO_MAX_SECONDS = 0 to score them.")
     if too_small:
         log(f"Skipped {too_small} images under the {min_edge}px size floor "
             f"(icons, emoji, memes, web thumbnails). Pass --min-edge 0 to score them.")
@@ -2146,16 +2771,18 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
         todo = todo[: args.limit]
 
     n_todo_videos = sum(1 for p, _ in todo if is_video(p))
-    log(f"{len(paths) - len(todo) - too_small} already scored, {len(todo)} to do "
+    log(f"{len(paths) - len(todo) - too_small - live_clips} already scored, {len(todo)} to do "
         f"({n_todo_videos} of them videos)")
     if not todo:
+        RUN.idle = "nothing new to score"
+        log("Running on: no models loaded - nothing new to score")
         return
 
     # Fail fast and legibly on a torch/torchvision mismatch, rather than after
     # a minute of model loading with an error that blames CLIP.
     check_torchvision_compat()
 
-    scorer = Scorer(device=args.device, use_nima=not args.no_nima)
+    scorer = Scorer(device=args.device, use_musiq=not args.no_musiq)
 
     frame_work = out_dir / "_frame_tmp"
     started = time.time()
@@ -2185,20 +2812,23 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
                 created = probe_video_created(p)
                 frames = sample_video_frames(p, frame_work, every=args.video_every)
             except Exception as exc:
+                cache.forget_video(str(p))
                 bad = PhotoResult(path=str(p), rel_path=str(rel), folder=folder,
                                   filename=p.name, mtime=st.st_mtime, size=st.st_size,
                                   source_type="video_frame", source_video=str(p),
                                   error=f"{type(exc).__name__}: {exc}")
                 cache.upsert(bad); cache.commit()
                 log(f"  [{i}/{len(todo)}] {p.name}: FAILED to sample - {exc}")
-                if args.verbose:
-                    traceback.print_exc()
+                log_traceback(args.verbose)
                 continue
 
             log(f"  [{i}/{len(todo)}] {p.name}: "
                 f"{hhmmss(duration) if duration else '?'} -> {len(frames)} frames "
                 f"every {args.video_every:g}s")
 
+            # Frames from an earlier version of the clip go, not only the ones at
+            # the same times.
+            cache.forget_video(str(p))
             kept = 0
             for ts, jpg in frames:
                 vpath = make_virtual_path(p, ts)
@@ -2223,16 +2853,17 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
                     height=vsize[1] if vsize else None,
                 )
                 try:
-                    img = Image.open(jpg); img.load(); img = img.convert("RGB")
+                    img = open_image(jpg).convert("RGB")
                     _score_one(img, res, scorer, out_dir,
                                not args.no_thumbs, not args.no_previews)
                     kept += 1
                 except Exception as exc:
                     res.error = f"{type(exc).__name__}: {exc}"
-                    if args.verbose:
-                        traceback.print_exc()
+                    log_traceback(args.verbose)
                 cache.upsert(res)
                 units_done += 1
+                RUN.scored = units_done
+                RUN.scoring_secs = time.time() - started
 
             cache.commit()
             log(f"      scored {kept}/{len(frames)} frames")
@@ -2248,7 +2879,7 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
             size=st.st_size,
         )
         try:
-            img = load_image(p, PREVIEW_SIZE if not args.no_previews else SCORING_SIZE)
+            img = load_image(p, PREVIEW_SIZE if not args.no_previews else DETAIL_SIZE)
             # Backstop for the formats read_dimensions() cannot measure without
             # decoding - RAW, in practice. Reaching this is close to unheard of,
             # but a decoded size is authoritative and costs nothing to check.
@@ -2263,11 +2894,12 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
                        not args.no_thumbs, not args.no_previews)
         except Exception as exc:
             res.error = f"{type(exc).__name__}: {exc}"
-            if args.verbose:
-                traceback.print_exc()
+            log_traceback(args.verbose)
 
         cache.upsert(res)
         units_done += 1
+        RUN.scored = units_done
+        RUN.scoring_secs = time.time() - started
 
         if i % 25 == 0 or i == len(todo):
             cache.commit()
@@ -2311,7 +2943,11 @@ def run_extraction(cache: Cache, out_dir: Path, fmt: str = VIDEO_EXTRACT_FORMAT)
 
         ts = row["timestamp_s"] or 0.0
         vpath = Path(video)
-        dest = dest_root / vpath.stem / f"{vpath.stem}_{ts:08.2f}s_{row['composite']:.0f}.{fmt}"
+        # Cameras reuse names - every card has an MVI_0001 - so the folder also
+        # says which clip, and which version of it, the still came from.
+        which = hashlib.sha256(f"{video}|{row['mtime']:.0f}".encode()).hexdigest()[:6]
+        dest = (dest_root / f"{vpath.stem}-{which}"
+                / f"{vpath.stem}_{ts:08.2f}s_{row['composite']:.0f}.{fmt}")
 
         if dest.exists() and dest.stat().st_size > 0:
             cache.set_extracted(row["path"], str(dest))
@@ -2334,13 +2970,22 @@ def run_extraction(cache: Cache, out_dir: Path, fmt: str = VIDEO_EXTRACT_FORMAT)
     return written
 
 
-def run_dedup(cache: Cache) -> int:
+def run_dedup(cache: Cache, root: Optional[Path] = None,
+              min_edge: int = MIN_IMAGE_EDGE) -> int:
     """
     Group near-identical frames and keep only the highest-scoring one as the
     representative. Duplicates stay in the database (flagged) so nothing is
     hidden from you permanently - they're just filtered out of the main report.
+
+    Worked out afresh each time, and, given the library, from the photographs a
+    report can show: one that has been deleted or hidden must not go on standing
+    for the ones still there.
     """
+    cache.clear_dups()
     rows = cache.hashes_for_dedup()
+    if root is not None:
+        here = {r["path"] for r in filter_hidden(cache.all_rows(), root, min_edge, quiet=True)}
+        rows = [r for r in rows if r[0] in here]
     log(f"Deduplicating {len(rows)} scored images (hamming <= {PHASH_HAMMING_THRESHOLD})")
 
     # Banded LSH so we don't do N^2 comparisons on 3500+ images.
@@ -2404,7 +3049,6 @@ def run_dedup(cache: Cache) -> int:
             continue
         members.sort(key=lambda m: m[1], reverse=True)
         keeper = members[0][0]
-        cache.set_dup(keeper, None)
         for path, _ in members[1:]:
             cache.set_dup(path, keeper)
             dup_count += 1
@@ -2440,11 +3084,6 @@ def _to_url_path(p: str) -> str:
     return s
 
 
-def win_file_url(path: str) -> str:
-    """file:/// URL that opens the file itself."""
-    return "file:///" + _to_url_path(path)
-
-
 def win_folder_url(path: str) -> str:
     """file:/// URL for the containing folder - opens it in Explorer."""
     s = path.replace("\\", "/")
@@ -2456,27 +3095,26 @@ def write_csv(rows, dest: Path, tags: Optional[dict] = None) -> None:
     cols = ["verdict", "composite", "folder", "filename", "taken_at", "note", "source_type",
             "width", "height",
             "timestamp_s", "extracted_path", "subject_tier", "subject_label",
-            "aesthetic_raw", "nima_raw", "sharpness", "dup_of", "path", "source_video", "error"]
+            "laion_raw", "musiq_raw", "sharpness", "sharp_regions", "motion_aniso",
+            "exposure_s", "focal_35mm", "dup_of", "path",
+            "source_video", "error"]
     tags = tags or {}
 
     def cell(row, col):
-        # Tolerates rows from a database that predates a column: a stale CSV
-        # beats a crash halfway through writing the report.
-        try:
-            return row[col]
-        except (IndexError, KeyError):
-            return None
+        """A cell a spreadsheet will show rather than run: names can start with '='."""
+        v = row[col]
+        return "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
 
     with open(dest, "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
         w.writerow(cols + ["megapixels", "taken_date", "taken_time", "tags"])
         for r in rows:
             real = split_virtual_path(r["path"])[0]
-            wpx, hpx = cell(r, "width"), cell(r, "height")
+            wpx, hpx = r["width"], r["height"]
             w.writerow([cell(r, c) for c in cols]
                        + [f"{(wpx * hpx) / 1e6:.1f}" if wpx and hpx else "",
-                          pretty_date(cell(r, "taken_at")),
-                          pretty_time(cell(r, "taken_at")),
+                          pretty_date(r["taken_at"]),
+                          pretty_time(r["taken_at"]),
                           "; ".join(tags.get(r["path"], tags.get(real, [])))])
 
 
@@ -2489,7 +3127,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 <!-- Without this a phone lays the page out at 980px and then shrinks it, so
      the grid never reflows and every control is too small to hit. -->
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Photo Scout - photograph quality report</title>
+<title>Photo Scout - __TITLE__</title>
 <style>
  :root { color-scheme: dark; }
  body { background:#111; color:#e8e8e8; font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif; margin:0; }
@@ -2813,18 +3451,18 @@ HTML_TEMPLATE = r"""<!doctype html>
    .controls button { padding:5px 8px; font-size:12.5px; }
    .controls select { padding:4px 8px; }
    #zoom button { min-width:30px; padding:5px 8px; font-size:14px; }
-   /* A 60% basis gives the search box a row of its own, shared with Save tags,
-      rather than letting it squeeze in after something else and overflow. */
-   #searchbox { flex:1 1 60%; min-width:0; padding:2px 7px; }
+   /* A 40% basis gives the search box a row of its own, shared with Save tags
+      and Load tags, rather than letting it squeeze in after something else. */
+   #searchbox { flex:1 1 40%; min-width:0; padding:2px 7px; }
    #q { min-width:0; }
    #folder { margin-left:0 !important; }
    /* Rows, in order: the rating bands; the view switch with the
       near-duplicates box and the zoom beside it; the folder picker (All photos
-      only); sort and Photos/video; search and Save tags. */
+      only); sort and Photos/video; search; Save and Load tags. */
    #views, .controls label, #zoom { order:1; }
    #folder { order:2; }
    #sort, #kind { order:3; }
-   #searchbox, #savetags { order:4; }
+   #searchbox, #savetags, #loadtags { order:4; }
    /* Sort and Photos/video share a row, each taking half. A long choice is
       cut short rather than pushing the other onto a row of its own. */
    #sort, #kind { flex:1 1 40%; min-width:0; }
@@ -2832,14 +3470,12 @@ HTML_TEMPLATE = r"""<!doctype html>
  }
 </style>
 <header>
-  <h1>Photo Scout &mdash; photograph quality</h1>
+  <h1>Photo Scout &mdash; __HEADING__</h1>
   <div class="stats">__STATS__ &middot; <b id="shown" role="status" aria-live="polite"></b></div>
   <div class="controls">
     <button data-f="all" class="on">All</button>
     <button data-f="TOP PICK">Top picks</button>
-    <button data-f="STRONG">Strong</button>
-    <button data-f="MAYBE">Maybe</button>
-    <button data-f="PASS">Pass</button>
+    <button data-f="STRONG">Strong</button>__MORE_BANDS__
     <span id="views">
       <button type="button" data-view="folders">Folders</button>
       <button type="button" data-view="all">All photos</button>
@@ -2873,8 +3509,9 @@ HTML_TEMPLATE = r"""<!doctype html>
              placeholder="filter by folder, filename or tag">
       <div id="tagmenu"></div>
     </div>
-    <button id="savetags" title="Download tags.json so your tags survive a rebuild">
+    <button id="savetags" title="Download a copy of your tags">
       Save tags</button>
+    <button id="loadtags" title="Load tags from a file you saved">Load tags</button>
   </div>
 </header>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -3059,11 +3696,10 @@ __CARDS__
  })();
 
  // ==== tags =================================================================
- // State is { "<card key>": ["Lake Photos", ...] }, seeded from tags.json by the
- // Python side and mirrored into localStorage on every edit so tags survive a
- // reload and a report rebuild. localStorage can be cleared by the browser, so
- // "Save tags" downloads tags.json for the script to bake in permanently.
- const TAGS = __TAGS_JSON__;
+ // State is { "<card key>": ["Lake Photos", ...] }, kept in localStorage on every
+ // edit, so tags survive a reload and a report rebuild. The browser can clear
+ // that, so "Save tags" downloads a copy.
+ const TAGS = {};
  const STORE_KEY = '__STORAGE_KEY__';
  const TAG_MAX = 40;
 
@@ -3370,7 +4006,63 @@ __CARDS__
    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
    dirty = false;
    saveBtn.textContent = 'Save tags';
-   toast('tags.json downloaded - move it into the report folder to keep it');
+   toast('tags.json downloaded');
+ };
+
+ // Load tags: a file saved earlier takes the place of what is here, with Undo.
+ function setTags(next) {
+   for (const k of Object.keys(TAGS)) delete TAGS[k];
+   for (const k of Object.keys(next)) TAGS[k] = next[k];
+   persist();
+   reblobAll();
+   liveCards().forEach(c => renderCardTags(c));
+   refreshTagUI();
+ }
+ function loadTags(text, name) {
+   let raw = null;
+   try { raw = JSON.parse(text); } catch (e) {}
+   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+     toast(name + ' is not a tags file'); return; }
+   const known = new Set([...liveCards(), ...document.getElementById('cardsrc').content.children]
+                         .map(c => c.dataset.tagkey));
+   const next = {};
+   let hit = 0, other = 0;
+   for (const key of Object.keys(raw)) {
+     if (!Array.isArray(raw[key]) || !raw[key].length) continue;
+     if (!known.has(key)) { other++; continue; }
+     const tags = new Map();
+     for (const t of raw[key]) {
+       const clean = typeof t === 'string' ? cleanTag(t) : '';
+       if (clean && !tags.has(clean.toLowerCase())) tags.set(clean.toLowerCase(), clean);
+     }
+     if (tags.size) { next[key] = [...tags.values()].sort((a, b) => a.localeCompare(b)); hit++; }
+   }
+   if (!hit) {
+     toast(other ? 'None of the photographs in ' + name + ' are in this report'
+                 : 'No tags in ' + name);
+     return;
+   }
+   const before = JSON.parse(JSON.stringify(TAGS));
+   if (allTags().length && !confirm('Replace the tags in this report with the ones in ' +
+                                    name + '?')) return;
+   setTags(next);
+   dirty = false;
+   if (saveBtn) saveBtn.textContent = 'Save tags';
+   toast('Tags loaded for ' + hit + (hit === 1 ? ' photo' : ' photos') +
+         (other ? ', ' + other + ' not in this report' : ''),
+         'Undo', () => { setTags(before); toast('Put the earlier tags back'); });
+ }
+ document.getElementById('loadtags').onclick = () => {
+   const f = document.createElement('input');
+   f.type = 'file'; f.accept = '.json,application/json';
+   // In the page while the picker is open: Safari can discard one that is not.
+   f.style.display = 'none'; document.body.appendChild(f);
+   f.oncancel = () => f.remove();
+   f.onchange = () => {
+     const file = f.files[0]; f.remove();
+     if (file) file.text().then(t => loadTags(t, file.name));
+   };
+   f.click();
  };
 
  let verdictFilter = 'all', showDups = false, query = '', kindFilter = 'all', folderFilter = 'all';
@@ -4027,19 +4719,14 @@ __CARDS__
  }
 
  grid.addEventListener('click', ev => {
-   const shot = ev.target.closest('.card .shot');
+   const shot = ev.target.closest('.card .shot, .card a[data-view]');
    if (!shot) return;
+   ev.preventDefault();
    const card = shot.closest('.card');
    const list = visible();
    const at = list.indexOf(card);
    if (at >= 0) show(at);
  });
- document.querySelectorAll('a[data-view]').forEach(a => a.onclick = ev => {
-   ev.preventDefault();
-   const at = visible().indexOf(a.closest('.card'));
-   if (at >= 0) show(at);
- });
-
  document.getElementById('lb-close').onclick = close;
  document.getElementById('lb-prev').onclick = () => show(idx - 1);
  document.getElementById('lb-next').onclick = () => show(idx + 1);
@@ -4206,19 +4893,29 @@ def script_json(obj, ensure_ascii: bool = True) -> str:
     the escaping as the same string, so this is a rewrite rather than a
     restriction on the data.
 
-    It matters because the strings here are file names, folder names and tag
-    keys. `<` and `>` are legal in a filename on Linux and macOS, and tags.json
-    is an editable file on disk, so neither can be assumed harmless.
+    It matters because the strings here are file and folder names. `<` and `>`
+    are legal in those on Linux and macOS, so they can't be assumed harmless.
     """
     return (json.dumps(obj, separators=(",", ":"), ensure_ascii=ensure_ascii)
             .replace("</", "<\\/")
             .replace("<!--", "<\\u0021--"))
 
 
-def write_html(rows, dest: Path, root: Path, stats: dict,
-               tags: Optional[dict] = None, view: str = "folders",
-               folder_outline: str = DEFAULT_FOLDER_OUTLINE) -> None:
-    tags = tags or {}
+def fill_template(template: str, values: dict) -> str:
+    """
+    Put each value in place of its __NAME__, in one pass over the template.
+
+    One pass because the values hold file and folder names: replacing one name at
+    a time would search text already filled in, so a photograph called
+    __GROUPS_JSON__.jpg would have that data written into the middle of its card.
+    """
+    return re.sub(r"__([A-Z_]+?)__", lambda m: values[m.group(1)], template)
+
+
+def write_html(rows, dest: Path, stats: dict,
+               view: str = "folders",
+               folder_outline: str = DEFAULT_FOLDER_OUTLINE,
+               strong_top: bool = False) -> None:
     previews_dir = dest.parent / "previews"
     # Which gallery each photograph belongs to. The order here is the order the
     # tiles are numbered in; the page sorts them for display.
@@ -4241,18 +4938,12 @@ def write_html(rows, dest: Path, root: Path, stats: dict,
         is_vid = (r["source_type"] == "video_frame")
         # Capture timestamp. Held as 'YYYY-MM-DD HH:MM:SS' so it sorts as plain
         # text down to the minute; rendered as "June 28, 2011 - 09:14".
-        iso = r["taken_at"] if "taken_at" in r.keys() else None
-        shot_on = pretty_taken(iso)   # escaped where it is written, in meta_line
+        iso = r["taken_at"]
         # A date baked into the folder name is dropped from the display: the
         # capture date beside it already says when, so "2011-07-05 - Wyoming"
         # would just print the same information twice.
         folder_shown = strip_folder_date(r["folder"])
-        # Pixel dimensions, when the row has them. A database scored before the
-        # columns existed simply shows nothing here rather than failing.
-        try:
-            wpx, hpx = r["width"], r["height"]
-        except (IndexError, KeyError):
-            wpx = hpx = None
+        wpx, hpx = r["width"], r["height"]
         res_txt = pretty_resolution(wpx, hpx)
         # The folder takes a line to itself, being the one field of unbounded
         # length. Its title attribute carries the full name when it is elided.
@@ -4340,18 +5031,27 @@ def write_html(rows, dest: Path, root: Path, stats: dict,
   </div>
 </div>""")
 
-    stats_html = (
-        f"<b>{stats['total']}</b> scored "
-        f"({stats['photos']} photos, {stats['video_frames']} frames from "
-        f"{stats['videos']} videos) &middot; "
-        f"<b>{stats['top']}</b> top picks &middot; "
-        f"<b>{stats['strong']}</b> strong &middot; "
-        f"<b>{stats['maybe']}</b> maybe &middot; "
-        f"<b>{stats['extracted']}</b> stills extracted from video &middot; "
-        f"<b>{stats['dups']}</b> near-duplicates hidden &middot; "
-        f"<b>{stats['folders']}</b> folders &middot; "
-        f"<b>{stats['errors']}</b> errors"
-    )
+    if strong_top:
+        stats_html = (
+            f"<b>{stats['top']}</b> top picks + <b>{stats['strong']}</b> strong "
+            f"= <b>{stats['top'] + stats['strong']}</b> photographs &middot; "
+            f"selected from {stats['total']} scored across "
+            f"{stats['folders']} folders &middot; "
+            f"<b>{stats['extracted']}</b> stills extracted from video"
+        )
+    else:
+        stats_html = (
+            f"<b>{stats['total']}</b> scored "
+            f"({stats['photos']} photos, {stats['video_frames']} frames from "
+            f"{stats['videos']} videos) &middot; "
+            f"<b>{stats['top']}</b> top picks &middot; "
+            f"<b>{stats['strong']}</b> strong &middot; "
+            f"<b>{stats['maybe']}</b> maybe &middot; "
+            f"<b>{stats['extracted']}</b> stills extracted from video &middot; "
+            f"<b>{stats['dups']}</b> near-duplicates hidden &middot; "
+            f"<b>{stats['folders']}</b> folders &middot; "
+            f"<b>{stats['errors']}</b> errors"
+        )
 
     # Folder picker. Subfolders are folded into their parent, so choosing
     # "2011-06-28 - Wyoming..." also shows its Old Faithful and Publish frames.
@@ -4369,12 +5069,6 @@ def write_html(rows, dest: Path, root: Path, stats: dict,
         options.append(f'<option value="{html.escape(name, quote=True)}">'
                        f'{html.escape(strip_folder_date(name))} ({tops[name]})</option>')
 
-    # Only tags for images actually in this report, so the shortlist variant
-    # doesn't ship the whole library's tags. Tag values are sanitized on the way
-    # in; the keys are file paths and are not, so script_json does the escaping.
-    keys = {r["path"] for r in rows}
-    payload = {k: v for k, v in tags.items() if k in keys}
-
     # Scope browser storage to this exact report file. Chrome treats every
     # file:// page as one origin, so without this the full report and the
     # shortlist report would fight over the same localStorage entry.
@@ -4383,33 +5077,36 @@ def write_html(rows, dest: Path, root: Path, stats: dict,
         usedforsecurity=False).hexdigest()[:16]
 
     pal = folder_palette(folder_outline)
-    out = (HTML_TEMPLATE
-           .replace("__CARDS__", "\n".join(cards))
-           .replace("__STATS__", stats_html)
-           .replace("__FOLDER_OPTIONS__", "\n".join(options))
-           .replace("__TAGS_JSON__", script_json(payload))
-           .replace("__GROUPS_JSON__", script_json(groups))
-           .replace("__FOLDLINE__", pal["line"])
-           .replace("__FOLDLINEHOVER__", pal["hover"])
-           .replace("__VIEW__", "all" if view == "all" else "folders")
-           .replace("__STORAGE_KEY__", store_key)
-           .replace("__PROJECT_URL__", PROJECT_URL)
-           )
+    out = fill_template(HTML_TEMPLATE, {
+        "TITLE": ("shortlist (top picks &amp; strong)" if strong_top
+                  else "photograph quality report"),
+        "HEADING": ('shortlist <span style="font-weight:400;color:#9a9a9a">'
+                    '(top picks &amp; strong only)</span>' if strong_top
+                    else "photograph quality"),
+        "MORE_BANDS": "" if strong_top else (
+            '\n    <button data-f="MAYBE">Maybe</button>'
+            '\n    <button data-f="PASS">Pass</button>'),
+        "CARDS": "\n".join(cards),
+        "STATS": stats_html,
+        "FOLDER_OPTIONS": "\n".join(options),
+        "GROUPS_JSON": script_json(groups),
+        "FOLDLINE": pal["line"],
+        "FOLDLINEHOVER": pal["hover"],
+        "VIEW": "all" if view == "all" else "folders",
+        "STORAGE_KEY": store_key,
+        "PROJECT_URL": PROJECT_URL,
+    })
     dest.write_text(out, encoding="utf-8")
 
 
-def filter_hidden(rows, root: Path, min_edge: int = MIN_IMAGE_EDGE):
+def filter_hidden(rows, root: Path, min_edge: int = MIN_IMAGE_EDGE, quiet: bool = False):
     """
     Drop rows that should not appear in a report: photographs under a hidden
     folder, photographs that are no longer on disk at all, and images below the
     size floor.
 
     The size check reads the dimensions recorded at scoring time rather than
-    reopening every file, so it is free. A row from a database written before
-    those columns existed has no dimensions, which counts as unknown and is
-    always kept - lowering the floor can only ever add photographs back, never
-    silently remove ones you have already seen. Rescore with --force to fill in
-    the missing sizes.
+    reopening every file, so it is free. A row without dimensions is always kept.
 
     Two mechanisms for the hidden half, because one is not enough:
 
@@ -4426,20 +5123,18 @@ def filter_hidden(rows, root: Path, min_edge: int = MIN_IMAGE_EDGE):
     network share not mounted - the existence half is skipped entirely rather
     than reporting that every photograph has vanished.
     """
-    rows = list(rows)
+    # macOS metadata files an earlier run tried to score: never photographs.
+    rows = [r for r in rows if not is_apple_double(r["filename"] or r["path"])]
     by_path = [r for r in rows if not is_hidden(r["rel_path"] or r["path"])]
     hidden_n = len(rows) - len(by_path)
+    # Of those, how many came from a video editor's cache rather than a folder
+    # someone hid, so the log can say which is which.
+    cache_n = sum(1 for r in rows if is_hidden(r["rel_path"] or r["path"])
+                  and not any(part.strip().lower() == HIDE_DIR_NAME for part in
+                              str(r["rel_path"] or r["path"]).replace("\\", "/").split("/")))
 
-    def _too_small(r) -> bool:
-        try:
-            w, h = r["width"], r["height"]
-        except (IndexError, KeyError):
-            return False        # a database written before the columns existed
-        if not w or not h:
-            return False        # unknown resolution is never grounds for removal
-        return below_size_floor((w, h), min_edge)
-
-    sized = [r for r in by_path if not _too_small(r)]
+    sized = [r for r in by_path if not (r["width"] and r["height"] and
+                                        below_size_floor((r["width"], r["height"]), min_edge))]
     small_n = len(by_path) - len(sized)
     by_path = sized
 
@@ -4464,13 +5159,17 @@ def filter_hidden(rows, root: Path, min_edge: int = MIN_IMAGE_EDGE):
             except OSError:
                 kept.append(r)          # unreadable is not the same as absent
         by_path = kept
-    else:
+    elif not quiet:
         log(f"Note:      {root} is not reachable, so the report is built from "
             f"the database alone - photographs that have moved or been hidden "
             f"since the last scan may still appear.")
 
-    if hidden_n:
-        log(f"Hidden:    {hidden_n} photographs under {HIDE_DIR_NAME} left out")
+    if quiet:
+        return by_path
+    if hidden_n - cache_n:
+        log(f"Hidden:    {hidden_n - cache_n} photographs under {HIDE_DIR_NAME} left out")
+    if cache_n:
+        log(f"Hidden:    {cache_n} images from video editor cache folders left out")
     if small_n:
         log(f"Hidden:    {small_n} images under the {min_edge}px size floor left out")
     if missing_n:
@@ -4479,58 +5178,16 @@ def filter_hidden(rows, root: Path, min_edge: int = MIN_IMAGE_EDGE):
     return by_path
 
 
-def backfill_video_dates(cache: Cache) -> int:
-    """
-    Give already-scored video frames the date their clip was recorded.
-
-    Frames scored before this existed have no capture date, and re-scoring a
-    library to recover one would mean hours of GPU work for a field that costs
-    one header read. So it is filled in separately: one ffprobe per clip that
-    still has undated frames, no decoding, nothing re-scored. Returns how many
-    rows were dated.
-
-    Runs from report building rather than from scoring, so `--report-only`
-    picks it up too. Clips that genuinely recorded no date are probed once per
-    run and simply stay undated.
-    """
-    rows = [r for r in cache.all_rows()
-            if r["source_type"] == "video_frame" and r["source_video"]
-            and not r["taken_at"] and not r["error"]]
-    if not rows or not have_ffmpeg():
-        return 0
-
-    by_video: dict[str, list] = {}
-    for r in rows:
-        by_video.setdefault(r["source_video"], []).append(r)
-
-    dated = 0
-    for video, frames in by_video.items():
-        try:
-            if not Path(video).exists():
-                continue
-        except OSError:
-            continue
-        created = probe_video_created(Path(video))
-        if not created:
-            continue
-        for r in frames:
-            when = frame_taken_at(created, r["timestamp_s"] or 0.0)
-            if when:
-                cache.conn.execute(
-                    "UPDATE photos SET taken_at=? WHERE path=?", (when, r["path"]))
-                dated += 1
-    if dated:
-        cache.commit()
-        log(f"Dated {dated} video frames from {len(by_video)} clips")
-    return dated
-
-
 def build_reports(cache: Cache, out_dir: Path, root: Path,
                   min_edge: int = MIN_IMAGE_EDGE, view: str = "folders",
-                  folder_outline: str = DEFAULT_FOLDER_OUTLINE) -> None:
-    backfill_video_dates(cache)
+                  folder_outline: str = DEFAULT_FOLDER_OUTLINE,
+                  strong_top: bool = False) -> None:
+    """
+    The full report, or with strong_top only the shortlist, under its own file
+    names so that neither report replaces the other.
+    """
     rows = filter_hidden(cache.all_rows(), root, min_edge)
-    tags = load_tags(out_dir)
+    tags = load_tags(out_dir)      # for the CSV files only
     stats = {
         "total": sum(1 for r in rows if not r["error"]),
         "top": sum(1 for r in rows if r["verdict"] == "TOP PICK" and not r["dup_of"]),
@@ -4544,11 +5201,30 @@ def build_reports(cache: Cache, out_dir: Path, root: Path,
         "videos": len({r["source_video"] for r in rows if r["source_video"]}),
         "extracted": sum(1 for r in rows if r["extracted_path"]),
     }
-    write_html(rows, out_dir / "report.html", root, stats, tags,
+    # A shortlisted photograph's near-duplicates stay in the --strong-top report,
+    # hidden behind its checkbox as in the full one.
+    strong = [r for r in rows if not r["error"] and r["verdict"] in SHORTLIST_VERDICTS]
+    shortlist = [r for r in strong if not r["dup_of"]]
+
+    if strong_top:
+        page, table = (out_dir / f"report_strong_top.{ext}" for ext in ("html", "csv"))
+        write_html(strong, page, stats, view=view, folder_outline=folder_outline,
+                   strong_top=True)
+        write_csv(strong, table, tags)
+        log(f"Shortlist report: {page}")
+        log(f"  {stats['top']} top picks + {stats['strong']} strong = {len(shortlist)} "
+            f"photographs, selected from {stats['total']} scored across "
+            f"{stats['folders']} folders.")
+        if not shortlist:
+            log("  Nothing reached STRONG yet. If the library is fully scored, the "
+                "bands may need fitting - run with --calibrate.")
+        log(f"CSV:              {table}")
+        log("  (report.html, report.csv and shortlist.csv are left as they were)")
+        return
+
+    write_html(rows, out_dir / "report.html", stats,
                view=view, folder_outline=folder_outline)
     write_csv(rows, out_dir / "report.csv", tags)
-
-    shortlist = [r for r in rows if r["verdict"] in ("TOP PICK", "STRONG") and not r["dup_of"]]
     write_csv(shortlist, out_dir / "shortlist.csv", tags)
 
     log(f"Report:    {out_dir / 'report.html'}")
@@ -4564,21 +5240,37 @@ def build_reports(cache: Cache, out_dir: Path, root: Path,
 # main
 # ---------------------------------------------------------------------------
 
+def overlaps(a: Path, b: Path) -> bool:
+    """Whether one folder is the other, or holds it."""
+    a, b = a.resolve(), b.resolve()
+    return a == b or a in b.parents or b in a.parents
+
+
+# Everything Photo Scout ever writes to its output folder, and so everything
+# --reset removes. Anything else in there, tags.json included, is left alone.
+OUTPUT_DIRS = ("thumbs", "previews", "extracted_stills", "_frame_tmp", LOG_DIR)
+OUTPUT_FILES = ("report.html", "report.csv", "shortlist.csv",
+                "report_strong_top.html", "report_strong_top.csv", CALIBRATION_FILE,
+                "ghost_dryrun.html", "ghost-quarantine.sh",
+                "scores.sqlite3-journal", "scores.sqlite3-wal", "scores.sqlite3-shm",
+                "scores.sqlite3")
+
+
 def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
     """
     Delete everything this script has produced, so the next run starts clean.
 
-    Deliberately narrow: it will only ever remove a directory literally named
-    OUTPUT_DIRNAME sitting directly inside --root. Your photographs live outside
-    that directory and are never touched. The guards below exist so that a
-    mistyped --root can't turn this into a recursive delete of something else.
+    Deliberately narrow: it works only in an output directory that holds
+    scores.sqlite3 and neither contains --root nor sits inside it, never in a
+    drive or home root, and removes only the files and folders Photo Scout
+    itself makes. A mistyped --out must never become a delete of something else.
     """
     import shutil as _sh
 
     resolved = out_dir.resolve()
-    if resolved == root.resolve() or root.resolve() in resolved.parents:
-        log(f"Refusing to reset: {out_dir} is inside the photo library {root}, "
-            f"which is read-only.")
+    if overlaps(root, out_dir):
+        log(f"Refusing to reset: {out_dir} and the photo library {root} are the same "
+            f"folder, or one is inside the other. The library is read-only.")
         return False
     if resolved.parent == resolved or resolved == Path.home().resolve():
         log(f"Refusing to reset: {out_dir} is a filesystem or home root.")
@@ -4599,7 +5291,7 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
             f"does not look like a photo_scout output directory.")
         log(f"  It contains: {', '.join(sorted(p.name for p in contents)[:6])}"
             f"{' ...' if len(contents) > 6 else ''}")
-        log(f"  Delete it yourself if you're sure, or point --out somewhere else.")
+        log("  Delete it yourself if you're sure, or point --out somewhere else.")
         return False
 
     scored = thumbs = previews = stills = 0
@@ -4607,9 +5299,8 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
     db = out_dir / "scores.sqlite3"
     if db.exists():
         try:
-            conn = sqlite3.connect(db)
-            scored = conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
-            conn.close()
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                scored = conn.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
         except Exception:
             # This feeds a summary line. No count is a fine answer.
             pass  # nosec B110
@@ -4623,23 +5314,30 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
                 previews = n
             else:
                 stills = n
-    for f in out_dir.rglob("*"):
-        if f.is_file():
-            try:
-                total_bytes += f.stat().st_size
-            except OSError:
-                pass
+    # The database goes last: it is what marks this folder as ours if the reset
+    # has to be run again.
+    names = {p.name: p for p in contents}
+    doomed = [names[n] for n in OUTPUT_DIRS + OUTPUT_FILES if n in names]
+    for f in (f for p in doomed for f in ([p] if p.is_file() else p.rglob("*"))):
+        try:
+            total_bytes += f.stat().st_size if f.is_file() else 0
+        except OSError:
+            pass
 
-    log(f"About to delete {out_dir}")
+    log(f"About to delete Photo Scout's results in {out_dir}")
     log(f"  {scored} scored results, {thumbs} thumbnails, {previews} previews, "
         f"{stills} extracted stills")
-    log(f"  {total_bytes / 1e6:.0f} MB total, plus any saved calibration")
+    log(f"  {total_bytes / 1e6:.0f} MB total, including any saved calibration")
     log("  Your photographs and video are NOT in this directory and are not affected.")
 
-    tags_path = out_dir / TAGS_FILE
-    tags_blob = tags_path.read_bytes() if tags_path.exists() else None
-    if tags_blob is not None:
+    keep = out_dir / TAGS_FILE
+    if keep.exists():
         log(f"  {TAGS_FILE} will be PRESERVED - tags are your work, not output.")
+
+    others = sorted(n for n, p in names.items() if p not in doomed and n != TAGS_FILE)
+    if others:
+        log(f"  Left alone, since Photo Scout did not make them: {', '.join(others[:6])}"
+            f"{' ...' if len(others) > 6 else ''}")
 
     if not assume_yes:
         try:
@@ -4650,11 +5348,28 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
             log("Canceled - nothing was deleted.")
             return False
 
-    _sh.rmtree(out_dir)
-    if tags_blob is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        tags_path.write_bytes(tags_blob)
-        log(f"Deleted. {TAGS_FILE} restored; starting from scratch otherwise.")
+    # Windows will not delete a file another program has open - a run still in
+    # progress, or report.csv in Excel. Renaming a file to its own name fails the
+    # same way but changes nothing, so that is found before anything is gone.
+    # tags.json is never touched, not even to put it back.
+    doing = "nothing was deleted"
+    try:
+        for p in doomed:
+            if p.is_file():
+                os.replace(p, p)
+        doing = "the reset is incomplete - run it again"
+        for p in doomed:
+            if p.is_dir() and not p.is_symlink():
+                _sh.rmtree(p)
+            else:
+                p.unlink()
+    except OSError as exc:
+        log(f"Could not reset: {exc}")
+        log(f"  Close whatever is using {out_dir}; {doing}.")
+        return False
+
+    if keep.exists():
+        log(f"Deleted. {TAGS_FILE} kept; starting from scratch otherwise.")
     else:
         log("Deleted. Starting from scratch.")
     return True
@@ -4669,10 +5384,12 @@ def main(argv=None) -> int:
     ap.add_argument("--out", metavar="DIR",
                     help="Where to keep scores, thumbnails, previews and reports. "
                          "Defaults to a '_photo_scout' folder beside this script. "
-                         "Must not be inside --root.")
+                         "Must not be inside --root, or contain it.")
     ap.add_argument("--folder", help="Score only this subfolder of --root")
     ap.add_argument("--limit", type=int, help="Stop after N new images (for testing)")
-    ap.add_argument("--force", action="store_true", help="Re-score even if cached")
+    ap.add_argument("--rescore", action="store_true",
+                    help="Run the models on every photograph again, even ones already "
+                         "scored. Slow; uses the GPU if there is one.")
     ap.add_argument("--reset", action="store_true",
                     help="Delete all previous results (scores, thumbnails, previews, "
                          "calibration) and start over. Only ever removes the script's "
@@ -4680,17 +5397,20 @@ def main(argv=None) -> int:
     ap.add_argument("--yes", "-y", action="store_true",
                     help="Skip the --reset confirmation prompt")
     ap.add_argument("--report-only", action="store_true", help="Rebuild reports, score nothing")
+    ap.add_argument("--strong-top", action="store_true",
+                    help="Write a report of only the TOP PICK and STRONG photographs, as "
+                         "report_strong_top.html and .csv, instead of the full report. "
+                         "Add --report-only to make it from what is already scored.")
     ap.add_argument("--calibrate", action="store_true",
-                    help="Force a re-fit of the score ranges and verdict bands right "
-                         "now, then rebuild the reports. Normally unnecessary - this "
-                         "happens automatically after scoring. Loads no models.")
+                    help="Refit the score curve to your library now, rather than when "
+                         "it has next grown by 10%%. Use it after changing the weights "
+                         "or BAND_QUANTILES. Seconds; loads no models.")
     ap.add_argument("--no-calibrate", action="store_true",
                     help="Do not calibrate automatically after scoring. Scores will "
                          "use the shipped defaults, which squash most libraries.")
-    ap.add_argument("--recompute", action="store_true",
-                    help="Rebuild scores and verdicts from cached model outputs after "
-                         "editing the weights or bands. Loads no models.")
-    ap.add_argument("--no-nima", action="store_true", help="Skip the NIMA technical model")
+    ap.add_argument("--no-musiq", action="store_true",
+                    help="Skip the MUSIQ model and score on LAION and subject alone "
+                         "(faster on a CPU)")
     ap.add_argument("--no-thumbs", action="store_true", help="Skip contact-sheet thumbnails")
     ap.add_argument("--no-previews", action="store_true",
                     help="Skip the larger JPEGs the lightbox displays (saves disk, "
@@ -4720,6 +5440,7 @@ def main(argv=None) -> int:
     ap.add_argument("--device", help="Force torch device: cuda / cpu")
     ap.add_argument("--verbose", action="store_true", help="Print full tracebacks on error")
     args = ap.parse_args(argv)
+    printable_output()
 
     # This value is written into the report's stylesheet, so it is checked
     # before anything else happens rather than throwing from inside the
@@ -4740,10 +5461,12 @@ def main(argv=None) -> int:
 
     # The photo library is read-only input. Refuse to put working files in it,
     # so scores, thumbnails and previews can never end up among the originals.
-    if out_dir == root or root in out_dir.parents:
-        log(f"ERROR: the output directory {out_dir} is inside the photo library {root}.")
-        log("       The library is treated as read-only. Pass --out with a location")
-        log("       outside it, or omit --out to use the default:")
+    # Nor may the library sit inside the output folder, where --reset works.
+    if overlaps(root, out_dir):
+        log(f"ERROR: the output directory {out_dir} and the photo library {root}")
+        log("       overlap: they are the same folder, or one is inside the other. The")
+        log("       library is treated as read-only. Pass --out with a location outside")
+        log("       it, or omit --out to use the default:")
         log(f"       {DEFAULT_OUT_DIR}")
         return 2
 
@@ -4751,44 +5474,105 @@ def main(argv=None) -> int:
         if not run_reset(root, out_dir, args.yes):
             return 1
     out_dir.mkdir(parents=True, exist_ok=True)
-    log(f"Library (read-only): {root}")
-    log(f"Output:              {out_dir}")
-    cache = Cache(out_dir / "scores.sqlite3")
+    global RUN
+    with logging_to(out_dir / LOG_DIR, sys.argv[1:] if argv is None else argv):
+        log(f"Library (read-only): {root}")
+        log(f"Output:              {out_dir}")
+        cache = Cache(out_dir / "scores.sqlite3")
 
-    # A saved calibration applies to every mode, so newly scored photos are
-    # judged on the same scale as everything already in the database.
-    existing_cal = None if args.calibrate else load_calibration(out_dir)
+        # A saved calibration applies to every mode, so newly scored photos are
+        # judged on the same scale as everything already in the database.
+        existing_cal = None if args.calibrate else load_calibration(out_dir)
+
+        # Everything below is timed, and summarized at the end - or at Ctrl+C,
+        # with the time so far, before the "progress is saved" message.
+        RUN = RunSummary()
+        try:
+            rc = run_modes(args, root, out_dir, cache, existing_cal)
+        except KeyboardInterrupt:
+            RUN.log(stopped=True)
+            raise
+        except ModelUnavailable as exc:
+            for line in f"ERROR: {exc}".splitlines():
+                log(line)
+            log("Photo Scout downloads its models the first time it scores. Check your")
+            log("internet connection, then run the same command again. Anything already")
+            log("scored is saved.")
+            return 1
+        finally:
+            cache.close()             # Windows cannot delete or move an open file
+        if rc == 0:
+            RUN.log()
+        return rc
+
+
+def run_modes(args, root: Path, out_dir: Path, cache: "Cache",
+              existing_cal: Optional[dict]) -> int:
+    """The work itself, one stage at a time, each timed into RUN."""
+    def reports():
+        with RUN.stage("Reports"):
+            build_reports(cache, out_dir, root, args.min_edge,
+                          view=args.view, folder_outline=args.folder_outline,
+                          strong_top=args.strong_top)
+
+    def stills():
+        if not args.no_extract and not args.no_video and have_ffmpeg():
+            with RUN.stage("Video stills"):
+                written = run_extraction(cache, out_dir)
+            if not written:
+                RUN.drop("Video stills")
+
+    if (args.calibrate or args.report_only) and not args.no_dedup and cache.has_dups():
+        run_dedup(cache, root, args.min_edge)
 
     if args.calibrate:
-        if run_calibrate(cache, out_dir) is None:
-            return 1
-        run_recompute(cache)
-        if not args.no_extract and not args.no_video and have_ffmpeg():
-            run_extraction(cache, out_dir)
-        build_reports(cache, out_dir, root, args.min_edge,
-                      view=args.view, folder_outline=args.folder_outline)
+        RUN.idle = "refitting the score curve"
+        log("Running on: no models loaded - refitting the score curve")
+        with RUN.stage("Calibration"):
+            if run_calibrate(cache, out_dir) is None:
+                log("The " + ("curve already saved" if load_calibration(out_dir)
+                              else "default scale") + " stays in use.")
+            run_regrade(cache)
+        stills()
+        reports()
         return 0
 
-    if args.recompute:
-        run_recompute(cache)
-        build_reports(cache, out_dir, root, args.min_edge,
-                      view=args.view, folder_outline=args.folder_outline)
-        return 0
+    # Scores, verdicts and card text follow the script's settings as they are
+    # now - weights, penalties, floors, bands - so a change to any of them
+    # takes effect on this run, with nothing to remember to do.
+    run_regrade(cache, quiet=True)
 
-    if not args.report_only:
-        run_scoring(root, out_dir, cache, args)
+    if args.report_only:
+        RUN.idle = "reports only"
+        log("Running on: no models loaded - reports only")
+    else:
+        with RUN.stage("Scoring") as entry:
+            try:
+                run_scoring(root, out_dir, cache, args)
+            finally:
+                # Filled in on the way out either way, so a run stopped with
+                # Ctrl+C still says how far it got. The rate is over the
+                # scoring itself, not the model loading before it, so it
+                # means the same on a run of ten as of ten thousand.
+                if RUN.scored:
+                    entry[2] = (f"{RUN.scored:,} image{'s' if RUN.scored != 1 else ''}, "
+                                f"{RUN.scored / max(RUN.scoring_secs, 1e-6):.1f} per second")
+                elif RUN.idle:
+                    entry[0], entry[2] = "Library check", "nothing new to score"
         if not args.no_dedup:
-            run_dedup(cache)
+            with RUN.stage("Duplicates"):
+                run_dedup(cache, root, args.min_edge)
         # Calibrate before extraction, not after: which video frames are worth
         # pulling out at full resolution depends on the scores, so they need to
         # be on the final scale first.
         if not args.no_calibrate:
-            auto_calibrate(cache, out_dir, existing_cal)
-        if not args.no_extract and not args.no_video and have_ffmpeg():
-            run_extraction(cache, out_dir)
+            with RUN.stage("Calibration"):
+                refit = auto_calibrate(cache, out_dir, existing_cal)
+            if not refit:
+                RUN.drop("Calibration")
+        stills()
 
-    build_reports(cache, out_dir, root, args.min_edge,
-                  view=args.view, folder_outline=args.folder_outline)
+    reports()
     return 0
 
 

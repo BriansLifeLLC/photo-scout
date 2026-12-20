@@ -15,10 +15,14 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("readonly")
+_tools.need("ffmpeg")
 import photo_scout as ps
 
-LIB = Path("/tmp/ro_library")
-WORK = Path("/tmp/ro_workdir")
+LIB = SCRATCH / "ro_library"
+WORK = SCRATCH / "ro_workdir"
 for d in (LIB, WORK):
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
@@ -57,11 +61,11 @@ print(f"library fingerprint: {len(before)} entries")
 
 class FakeScorer:
     def __init__(self, *a, **k): pass
-    def score(self, img):
+    def score(self, img, detail=None):
         # high enough that surviving video frames clear VIDEO_EXTRACT_MIN_SCORE,
         # so the extraction path writes into the work dir during this run
         self.n = getattr(self, "n", 0) + 1
-        return {"aesthetic_raw": 6.9 - (self.n % 7) * 0.05, "nima_raw": 6.0,
+        return {"laion_raw": 6.9 - (self.n % 7) * 0.05, "musiq_raw": 6.0,
                 "subject_score": 99.0,
                 "subject_label": ps.PRIMARY_PROMPTS[0][1], "subject_tier": "primary"}
 ps.Scorer = FakeScorer
@@ -79,9 +83,8 @@ buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     ps.main(["--root", str(LIB), "--out", str(OUT)])
     ps.main(["--root", str(LIB), "--out", str(OUT), "--calibrate"])
-    ps.main(["--root", str(LIB), "--out", str(OUT), "--recompute"])
     ps.main(["--root", str(LIB), "--out", str(OUT), "--report-only"])
-    ps.main(["--root", str(LIB), "--out", str(OUT), "--force"])
+    ps.main(["--root", str(LIB), "--out", str(OUT), "--rescore"])
 log = buf.getvalue()
 check("pipeline ran", (OUT / "report.html").exists())
 check("log states the library is read-only", "Library (read-only)" in log)
@@ -108,6 +111,59 @@ for want in ("scores.sqlite3", "report.html", "report.csv", "thumbs",
     check(f"output has {want}", (OUT / want).exists())
 check("extracted stills go there too", (OUT / "extracted_stills").exists())
 
+print("\n=== a changed setting takes effect on the next run of any kind ===")
+import sqlite3
+
+
+def grades():
+    con = sqlite3.connect(OUT / "scores.sqlite3")
+    got = dict(con.execute("SELECT verdict, COUNT(*) FROM photos GROUP BY verdict").fetchall())
+    notes = [n for (n,) in con.execute("SELECT note FROM photos")]
+    con.close()
+    return got, notes
+
+
+def report_only():
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        ps.main(["--root", str(LIB), "--out", str(OUT), "--report-only"])
+    return buf.getvalue()
+
+
+tops = grades()[0].get("TOP PICK", 0)
+check("the calibrated library has TOP PICKs to begin with", tops > 0, grades()[0])
+_saved = ps.TOP_PICK_MIN_AESTHETIC_LAION, ps.TOP_PICK_MIN_AESTHETIC_MUSIQ
+ps.TOP_PICK_MIN_AESTHETIC_LAION = ps.TOP_PICK_MIN_AESTHETIC_MUSIQ = 99.0
+log2 = report_only()
+check("a raised floor applies on a --report-only run", "TOP PICK" not in grades()[0], grades()[0])
+check("with nothing rescored", "no models loaded - reports only" in log2)
+ps.TOP_PICK_MIN_AESTHETIC_LAION, ps.TOP_PICK_MIN_AESTHETIC_MUSIQ = _saved
+report_only()
+check("putting it back restores the verdicts", grades()[0].get("TOP PICK", 0) == tops, grades()[0])
+
+con = sqlite3.connect(OUT / "scores.sqlite3")
+con.execute("UPDATE photos SET note = 'stale text from an older version'")
+con.commit()
+con.close()
+report_only()
+check("card text left by an older version is replaced by the next run",
+      not any(n == "stale text from an older version" for n in grades()[1]))
+
+_bands, _cal = ps.SHIPPED["VERDICT_BANDS"], OUT / "calibration.json"
+_cal.rename(OUT / "calibration.saved")
+try:
+    ps.SHIPPED["VERDICT_BANDS"] = [(0.0, "TOP PICK"), (-1.0, "STRONG"), (-2.0, "MAYBE"), (-3.0, "PASS")]
+    report_only()
+    check("uncalibrated, VERDICT_BANDS in the script apply on the next run too",
+          set(grades()[0]) == {"TOP PICK"}, grades()[0])
+finally:
+    ps.SHIPPED["VERDICT_BANDS"] = _bands
+    (OUT / "calibration.saved").rename(_cal)
+report_only()
+check("and the saved curve applies again once it is back", grades()[0].get("TOP PICK", 0) == tops,
+      grades()[0])
+check("the library is still untouched", fingerprint(LIB) == before)
+
 print("\n=== pointing --out inside the library is refused ===")
 for bad in (LIB, LIB / "_photo_scout", LIB / "2011 Wyoming" / "out"):
     buf = io.StringIO()
@@ -123,7 +179,7 @@ with contextlib.redirect_stdout(buf):
     refused = ps.run_reset(LIB, LIB / "_photo_scout", True)
 check("reset refuses a target inside the library", refused is False)
 # and it must refuse a directory that isn't ours, whatever it's called
-FOREIGN = Path("/tmp/ro_foreign"); shutil.rmtree(FOREIGN, ignore_errors=True)
+FOREIGN = SCRATCH / "ro_foreign"; shutil.rmtree(FOREIGN, ignore_errors=True)
 FOREIGN.mkdir(); (FOREIGN / "someones_taxes.pdf").write_text("important")
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
@@ -136,6 +192,36 @@ with contextlib.redirect_stdout(buf):
     refused = ps.run_reset(LIB, LIB, True)
 check("reset refuses the library root", refused is False and LIB.exists())
 check("library still intact after reset attempts", fingerprint(LIB) == before)
+
+print("\n=== nor can the library sit inside the output folder ===")
+NEST = SCRATCH / "ro_nest"; shutil.rmtree(NEST, ignore_errors=True)
+(NEST / "Photos").mkdir(parents=True); (NEST / "other").mkdir()
+for p in (NEST / "Photos" / "keep.jpg", NEST / "other" / "family.jpg", NEST / "notes.txt"):
+    p.write_bytes(b"irreplaceable")
+def survives():
+    return all(p.read_bytes() == b"irreplaceable" for p in
+               (NEST / "Photos" / "keep.jpg", NEST / "other" / "family.jpg", NEST / "notes.txt"))
+for extra in ([], ["--reset", "--yes"]):
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = ps.main(["--root", str(NEST / "Photos"), "--out", str(NEST), "--report-only"] + extra)
+    check(f"refused {extra}", rc == 2 and not (NEST / "scores.sqlite3").exists() and survives())
+# An earlier version accepted that layout, so its database may already be there.
+ps.Cache(NEST / "scores.sqlite3").close()
+with contextlib.redirect_stdout(io.StringIO()):
+    refused = ps.run_reset(NEST / "Photos", NEST, True)
+check("reset refuses a folder that holds the library", refused is False and survives())
+
+print("\n=== --reset removes only what Photo Scout made ===")
+for d in ("thumbs", "previews", "logs"):
+    (NEST / d).mkdir(); (NEST / d / "x.jpg").write_bytes(b"x")
+(NEST / "report.csv").write_text("x")
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    done = ps.run_reset(LIB, NEST, True)
+check("its own files are gone", done and not any(
+    (NEST / n).exists() for n in ("thumbs", "previews", "logs", "report.csv", "scores.sqlite3")))
+check("everything else is still there, and it said so", survives()
+      and "Left alone" in buf.getvalue() and "notes.txt" in buf.getvalue(), buf.getvalue()[-400:])
 
 print("\n=== default output location ===")
 check("default is beside the script, not in the library",

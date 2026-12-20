@@ -13,6 +13,8 @@ runs the genuine transformers code path through clip_features().
 """
 import sys
 from pathlib import Path
+import _tools
+_tools.need("torch", "transformers")
 import torch
 import transformers
 from transformers import CLIPModel, CLIPConfig

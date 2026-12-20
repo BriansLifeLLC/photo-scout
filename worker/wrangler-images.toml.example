@@ -1,0 +1,31 @@
+# The image Worker. Copy to wrangler-images.toml and fill it in. See worker/IMAGES.md.
+#
+#   cp wrangler-images.toml.example wrangler-images.toml
+#   npx wrangler secret put S3_KEY_ID   -c wrangler-images.toml
+#   npx wrangler secret put S3_SECRET   -c wrangler-images.toml
+#   npx wrangler secret put PASS_SECRET -c wrangler-images.toml
+#   npx wrangler deploy -c wrangler-images.toml
+#
+# wrangler-images.toml is git-ignored: it carries your own domain and bucket.
+
+name = "photo-images"
+main = "images-worker.js"
+compatibility_date = "2025-01-01"
+
+# The image path only - NOT the whole site.
+[[routes]]
+pattern = "example.com/psc-img/*"
+zone_name = "example.com"
+
+[vars]
+GHOST_ORIGIN = "https://example.com"
+S3_BUCKET = "your-bucket"
+S3_FOLDER = "photo-scout"
+# Backblaze B2, or another S3-compatible service. Remove for Amazon S3.
+S3_ENDPOINT = "https://s3.us-west-004.backblazeb2.com"
+# Amazon S3 needs the bucket's region; B2's is read from the endpoint.
+# S3_REGION = "us-east-1"
+
+# Secrets are never written here. Set them with `wrangler secret put` above:
+#   S3_KEY_ID, S3_SECRET  - a READ-ONLY key for the bucket
+#   PASS_SECRET           - a random string of at least 32 characters

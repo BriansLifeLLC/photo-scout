@@ -14,10 +14,12 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("tags_browser")
 import photo_scout as ps
-from playwright.sync_api import sync_playwright
 
-LIB = Path("/tmp/tagb_lib"); OUT = Path("/tmp/tagb_out")
+LIB = SCRATCH / "tagb_lib"; OUT = SCRATCH / "tagb_out"
 for d in (LIB, OUT):
     shutil.rmtree(d, ignore_errors=True)
 LIB.mkdir(parents=True)
@@ -30,15 +32,16 @@ for folder, n in {"2011 Wyoming": 4, "2010 Arches": 3}.items():
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": 5.0 + self.n * 0.12, "nima_raw": 5.0,
+        return {"laion_raw": 5.0 + self.n * 0.12, "musiq_raw": 5.0,
                 "subject_score": 90.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 ps.Scorer = FakeScorer
 ps.DEFAULT_OUT_DIR = OUT
 
-# seed one tag from the file so the load path is exercised too
+# A tags.json beside the report must not put tags on the page: they are the
+# browser's own.
 OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "tags.json").write_text(json.dumps(
     {str(LIB / "2010 Arches" / "DSC_0000.JPG"): ["Desert"]}), encoding="utf-8")
@@ -53,6 +56,7 @@ def check(label, cond, extra=""):
     ok &= bool(cond)
     print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     browser = pw.chromium.launch()
     page = browser.new_page()
@@ -78,10 +82,9 @@ with sync_playwright() as pw:
     total = page.eval_on_selector_all(".card", "e => e.length")
     print(f"       {total} cards loaded")
 
-    print("=== seeded tag renders ===")
-    seeded = page.eval_on_selector_all(
-        ".card .tag", "els => els.map(e => e.firstChild.textContent)")
-    check("tag from tags.json is on a card", "Desert" in seeded, str(seeded))
+    print("=== tags.json does not put tags on the page ===")
+    check("no card starts with a tag",
+          page.eval_on_selector_all(".card .tag", "e => e.length") == 0)
 
     print("\n=== typing a tag: Enter commits ===")
     first = page.locator(".card").first
@@ -339,22 +342,65 @@ with sync_playwright() as pw:
     page.fill("#q", ""); page.select_option("#folder", "all"); page.wait_for_timeout(250)
 
     print("\n=== stored tags stay tidy ===")
+    keeper = page.locator(".card").nth(2)
+    keeper.locator(".taginput").click()
+    keeper.locator(".taginput").type("Keeper,"); page.wait_for_timeout(200)
     check("no empty tag lists are persisted",
-          page.evaluate("""() => {const raw = localStorage.getItem(
-              Object.keys(localStorage).find(k => k.indexOf('photo') >= 0) ||
-              Object.keys(localStorage)[0]);
-            const o = JSON.parse(raw || '{}');
-            return Object.values(o).every(v => v && v.length);}"""))
+          page.evaluate("""() => {const o = JSON.parse(localStorage.getItem(STORE_KEY));
+            return Object.keys(o).length > 0 && Object.values(o).every(v => v && v.length);}"""))
 
     print("\n=== persistence across a reload ===")
-    state = page.evaluate("() => JSON.stringify(TAGS)")
+    kept = "() => JSON.stringify(Object.entries(TAGS).filter(e => e[1].length).sort())"
+    state = page.evaluate(kept)
     page.reload()
     page.wait_for_selector(".card")
     page.wait_for_timeout(200)
-    after = page.evaluate("() => JSON.stringify(TAGS)")
-    check("tags survive a reload via localStorage", after == state)
+    after = page.evaluate(kept)
+    check("tags survive a reload via localStorage", after == state and "Keeper" in after, after)
     check("chips re-render after reload",
           page.eval_on_selector_all(".card .tag", "e => e.length") > 0)
+
+    print("\n=== Load tags ===")
+    attached = []
+    def load(obj, name="mine.json"):
+        body = obj if isinstance(obj, str) else json.dumps(obj)
+        with page.expect_file_chooser() as fc:
+            page.click("#loadtags")
+        attached.append(fc.value.element.evaluate("e => e.isConnected"))
+        fc.value.set_files({"name": name, "mimeType": "application/json",
+                            "buffer": body.encode()})
+        page.wait_for_timeout(350)
+        return page.eval_on_selector("#toast", "e => e.textContent")
+    keys = page.evaluate("() => [...grid.children].map(c => c.dataset.tagkey)")
+    said = load("not json")
+    check("a file that is not tags is refused", "not a tags file" in said, said)
+    said = load({"Z:\\elsewhere.jpg": ["Lake"]})
+    check("a file about other photographs changes nothing",
+          "None of the photographs" in said and page.evaluate(kept) == after, said)
+    page.once("dialog", lambda d: d.dismiss())
+    load({keys[0]: ["Loaded"]})
+    check("declining the question changes nothing", page.evaluate(kept) == after)
+    page.once("dialog", lambda d: d.accept())
+    said = load({keys[0]: ["Loaded", "loaded", "<b>x</b>", 7], keys[1]: ["Second"],
+                 "Z:\\elsewhere.jpg": ["Lake"], "__proto__": ["Lake"]})
+    check("it says how many it loaded, and how many are not here",
+          "Tags loaded for 2 photos, 2 not in this report" in said, said)
+    got = page.evaluate("() => TAGS")
+    check("the file's tags take the place of the old ones, cleaned",
+          {k: v for k, v in got.items() if v} == {keys[0]: ["bxb", "Loaded"], keys[1]: ["Second"]},
+          str(got))
+    check("and show on the card", "Loaded" in page.eval_on_selector_all(
+        ".card .tag", "e => e.map(x => x.firstChild.textContent)"))
+    page.locator("#toast button").click(); page.wait_for_timeout(200)
+    check("Undo puts the earlier tags back", page.evaluate(kept) == after, page.evaluate(kept))
+    with page.expect_download() as dl:
+        page.click("#savetags")
+    saved = Path(dl.value.path()).read_text(encoding="utf-8")
+    page.evaluate("() => setTags({})"); load(saved)
+    check("a saved file loads back as it was", page.evaluate(kept) == after, page.evaluate(kept))
+
+    check("the picker is in the page while open, and gone after",
+          all(attached) and page.eval_on_selector_all("input[type=file]", "e => e.length") == 0)
 
     print("\n=== free-text search still works ===")
     page.fill("#q", "DSC_0001")

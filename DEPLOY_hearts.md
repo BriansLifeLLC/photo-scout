@@ -184,8 +184,9 @@ single quotes throughout this guide so that zsh does not rewrite them as you
 paste.)
 
 Standard Caddy has no per-IP rate limiter, so that layer from `SPEC_hearts.md`
-is not in place. The service's own limit of 60 writes per visitor per hour
-still is, and it is the one that catches a script. If you want a per-IP layer
+is not in place. The service's own limits still are: 60 likes and unlikes an hour
+per visitor, and 1,000 an hour from everybody together, which holds even when a
+script pretends to be a new visitor each time. If you want a per-IP layer
 too, a Cloudflare rate-limiting rule on `/api/hearts*` is far less trouble than
 a custom Caddy build.
 
@@ -207,7 +208,8 @@ python photo_scout_ghost.py \
 
 In Windows PowerShell, set it with `$env:HEARTS_ADMIN_TOKEN = "..."` and
 continue lines with a backtick rather than a backslash. Either way it lasts only
-for that terminal window.
+for that terminal window. Without the token, a publish with `--hearts-url` stops
+before uploading anything.
 
 `--key` is your Ghost Admin API key, a separate credential from the heart token;
 README section 12, "Getting a Ghost Admin API key", covers where to find it.
@@ -366,8 +368,8 @@ curl -i -s -X POST -H "X-Heart-Token: 11111111-2222-3333-4444-5555555555ab" \
 ```
 
 `{"error":"unknown photo_id"}` means the list of photographs was never
-registered, usually because the publish ran without the token. Fix it without
-republishing the page:
+registered, usually because the service was unreachable or refused the token during
+the publish. Fix it without republishing the page:
 
 ```bash
 HEARTS_ADMIN_TOKEN="<token>" python photo_scout_ghost.py \
@@ -387,7 +389,13 @@ docker compose logs --tail=30 hearts
 ```
 
 `cannot open /data/hearts.sqlite3` means the data folder is still owned by
-root — run the `chown` from step 2 and `docker compose up -d hearts`.
+root — run the `chown` from step 2. The service starts by itself within a minute,
+or at once with `docker compose restart hearts`.
+
+**Likes stop being saved for everyone, then come back.** The limit on likes from all
+visitors together was reached, usually by a script. Raise it with
+`HEARTS_TOTAL_WRITE_LIMIT` in `compose.hearts.yml` if your gallery is simply that busy;
+otherwise add a Cloudflare rate-limiting rule on `/api/hearts*`.
 
 **`/api/hearts` shows Ghost's 404 page.** The heart route is not being matched
 before Ghost's catch-all. In the Caddyfile, the `handle /api/hearts*` block must
@@ -427,6 +435,6 @@ Someone determined, with a script and a pool of addresses, can inflate the
 counts. Stopping that properly means CAPTCHAs or logins, which cost more in
 visitor friction than this data is worth.
 
-What *is* stopped: accidental double-counting, holding the button down, and
-casual gaming from one browser. Counts approximate distinct browsers — treat
+What *is* stopped: accidental double-counting, holding the button down, casual
+gaming from one browser, and filling the server's disk. Counts approximate distinct browsers — treat
 them as a popularity hint, not a ballot.

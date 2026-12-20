@@ -17,6 +17,9 @@ from pathlib import Path
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("folders")
 
 import photo_scout as ps                     # noqa: E402
 import photo_scout_ghost as pg               # noqa: E402
@@ -54,7 +57,7 @@ for folder, count in SPEC:
             "folder": folder,
             "taken_at": f"201{n % 3}-06-28 1{n % 6}:00:00",
             "resolution": "6000 x 4000 - 24.0 MP",
-            "note": "Aesthetic 70 · Technical 60 · Desert terrain",
+            "note": "Aesthetic 70 · Desert terrain",
             "thumb_url": f"/t/{n}.jpg",
             "preview_url": f"/p/{n}.jpg",
         })
@@ -73,7 +76,7 @@ check("a forward-slash subfolder merges too",
 check("a deeper subfolder still merges to the top level",
       pg.folder_group("2011-06-28 - Wyoming\\Day 2\\Publish") == "Wyoming")
 check("a photograph at the library root is Unfiled",
-      pg.folder_group("") == pg.UNFILED_GROUP == "Unfiled")
+      pg.folder_group("") == ps.UNFILED_GROUP == "Unfiled")
 check("an undated folder keeps its whole name",
       pg.folder_group("Portfolio") == "Portfolio")
 # strip_folder_date leaves a bare year alone, and the group name must not
@@ -93,46 +96,46 @@ SWATCHES = [
     "#fff",                          # short form
 ]
 for swatch in SWATCHES:
-    pal = pg.folder_palette(swatch)
+    pal = ps.folder_palette(swatch)
     check(f"{swatch}: both colors are real hex values",
           all(re.fullmatch(r"#[0-9a-f]{6}", pal[k]) for k in ("line", "hover")),
           str(pal))
-    seen = pg.contrast(pg._hex_rgb(pal["line"]), pg._hex_rgb(pg.TILE_BG))
+    seen = ps.contrast(ps._hex_rgb(pal["line"]), ps._hex_rgb(ps.TILE_BG))
     # 3:1 is the WCAG floor for a non-text interface element, which is what a
     # border is. Below it the folder shape is simply not there.
     check(f"{swatch}: the outline is visible on the card",
-          seen >= pg.OUTLINE_MIN_CONTRAST - 0.01, f"{seen:.2f}:1 {pal['line']}")
-    lit = pg.contrast(pg._hex_rgb(pal["hover"]), pg._hex_rgb(pg.TILE_BG))
+          seen >= ps.OUTLINE_MIN_CONTRAST - 0.01, f"{seen:.2f}:1 {pal['line']}")
+    lit = ps.contrast(ps._hex_rgb(pal["hover"]), ps._hex_rgb(ps.TILE_BG))
     check(f"{swatch}: hover is brighter than the resting line",
           lit >= seen, f"{lit:.2f} vs {seen:.2f}")
 
 check("a color already bright enough is left exactly as given",
-      pg.folder_palette("#b09468")["line"] == "#b09468")
+      ps.folder_palette("#b09468")["line"] == "#b09468")
 check("and one too dark is lifted rather than rejected",
-      pg.folder_palette("#3a2f1d")["line"] != "#3a2f1d",
-      pg.folder_palette("#3a2f1d")["line"])
+      ps.folder_palette("#3a2f1d")["line"] != "#3a2f1d",
+      ps.folder_palette("#3a2f1d")["line"])
 # Lifting must not turn it into a different color.
 import colorsys as _cs                                             # noqa: E402
-_h_in = _cs.rgb_to_hls(*pg._hex_rgb("#3a2f1d"))[0]
-_h_out = _cs.rgb_to_hls(*pg._hex_rgb(pg.folder_palette("#3a2f1d")["line"]))[0]
+_h_in = _cs.rgb_to_hls(*ps._hex_rgb("#3a2f1d"))[0]
+_h_out = _cs.rgb_to_hls(*ps._hex_rgb(ps.folder_palette("#3a2f1d")["line"]))[0]
 check("a lifted color keeps its hue", abs(_h_in - _h_out) < 0.02,
       f"{_h_in:.3f} -> {_h_out:.3f}")
 
 check("the default sits at the same weight as the page's muted text",
-      abs(pg.contrast(pg._hex_rgb(pg.DEFAULT_FOLDER_OUTLINE), pg._hex_rgb(pg.TILE_BG))
-          - pg.contrast(pg._hex_rgb("#9a9a9a"), pg._hex_rgb(pg.TILE_BG))) < 0.5,
+      abs(ps.contrast(ps._hex_rgb(pg.DEFAULT_FOLDER_OUTLINE), ps._hex_rgb(ps.TILE_BG))
+          - ps.contrast(ps._hex_rgb("#9a9a9a"), ps._hex_rgb(ps.TILE_BG))) < 0.5,
       "an outline much louder than the dates beside it would read as a highlight")
 
 for bad in ("nonsense", "#12345", "", "#gggggg", "rgb(1,2,3)"):
     try:
-        pg.folder_palette(bad)
+        ps.folder_palette(bad)
         check(f"{bad!r} is rejected", False)
     except ValueError:
         check(f"{bad!r} is rejected rather than rendered", True)
 
 
 print("\n=== the payload ===")
-html = pg.build_gallery_html(items, {})
+html = pg.build_gallery_html(items)
 blob = re.search(r'<script type="application/json" class="psc-data">(.*?)</script>',
                  html, re.S).group(1)
 data = json.loads(blob.replace("<\\/", "</").replace("<\\u0021--", "<!--"))
@@ -176,15 +179,15 @@ check("and the two view buttons",
       'data-view="folders"' in html and 'data-view="all"' in html)
 check("folders is the default view",
       'psc-view-folders' in html and 'data-view="folders"' in html)
-flat = pg.build_gallery_html(items, {}, view="all")
+flat = pg.build_gallery_html(items, view="all")
 check("--view all opens flat instead",
       'psc-view-folders' not in flat.split('<style>')[0] and
       'data-view="all"' in flat.split('<style>')[0])
 check("but the flat page still carries the folder machinery",
       'class="psc-folders"' in flat)
 
-tinted = pg.build_gallery_html(items, {}, folder_outline="#2e6f4f")
-tpal = pg.folder_palette("#2e6f4f")
+tinted = pg.build_gallery_html(items, folder_outline="#2e6f4f")
+tpal = ps.folder_palette("#2e6f4f")
 check("--folder-outline reaches the stylesheet",
       f"--psc-fold-line:{tpal['line']}" in tinted, tpal["line"])
 check("and the default is used when it is not given",
@@ -206,7 +209,7 @@ check("the narrow-screen overrides are still last in the stylesheet",
 
 # ---------------------------------------------------------------------------
 print("\n=== in a browser ===")
-OUT = Path("/tmp/fold_out")
+OUT = SCRATCH / "fold_out"
 shutil.rmtree(OUT, ignore_errors=True)
 OUT.mkdir(parents=True)
 # Inline images, so the page needs no image server and no network. Deliberately
@@ -224,7 +227,7 @@ SHAPES = [(60, 160), (160, 60), (100, 100), (80, 120)]      # tall, wide, square
 for k, it in enumerate(items):
     w, h = SHAPES[k % len(SHAPES)]
     it["thumb_url"] = it["preview_url"] = pix(w, h, (40 + k * 9 % 200, 90, 140))
-page_html = pg.build_gallery_html(items, {})
+page_html = pg.build_gallery_html(items)
 (OUT / "live.html").write_text(
     "<!doctype html><meta charset='utf-8'>"
     # A title, as Ghost gives the page, so the gallery has something to put
@@ -232,8 +235,8 @@ page_html = pg.build_gallery_html(items, {})
     "<title>Photo Scout Gallery</title>"
     "<body style='margin:0;background:#000'>" + page_html, encoding="utf-8")
 
-from playwright.sync_api import sync_playwright                      # noqa: E402
 
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     errors = []
@@ -699,7 +702,7 @@ with sync_playwright() as pw:
     def contrast(a, b):
         # Measured on what the browser actually computed, not on the hex in the
         # stylesheet, so a rule that never applied cannot pass this.
-        return pg.contrast(*[tuple(int(v) / 255 for v in re.findall(r"\d+", c)[:3])
+        return ps.contrast(*[tuple(int(v) / 255 for v in re.findall(r"\d+", c)[:3])
                              for c in (a, b)])
     link_bg = style(".psc-crumb .psc-link", "backgroundColor")
     for sel, what in ((".psc-back", "the way back"),
@@ -730,21 +733,6 @@ with sync_playwright() as pw:
     check("and its text is readable on it",
           contrast(style(".psc-crumb .psc-link", "color"), link_bg) >= 4.5,
           f'{contrast(style(".psc-crumb .psc-link", "color"), link_bg):.2f}:1')
-
-    print("\n--- links sent out by earlier versions of the page ---")
-    # Those carried a '#'. They still open the right thing, and the address is
-    # quietly rewritten, so copying it from the bar gives a link that previews.
-    L.goto(base + "#photo=" + target["id"]); L.wait_for_timeout(500)
-    check("an old '#' link to a photograph still opens it",
-          lb_open() and L.inner_text(".psc-lb .psc-cap") == target["n"],
-          L.inner_text(".psc-lb .psc-cap"))
-    check("and the address becomes the shareable form",
-          q_() == "?photo=" + target["id"] and hash_() == "", q_() + hash_())
-    L.goto(base + "#folder=wyoming-and-tetons"); L.wait_for_timeout(500)
-    check("an old '#' link to a folder still opens it",
-          L.inner_text(".psc-crumb h3") == "Wyoming and Tetons")
-    check("and is rewritten the same way",
-          q_() == "?folder=wyoming-and-tetons" and hash_() == "", q_() + hash_())
 
     print("\n--- a query the page arrived with is kept ---")
     # A referral tag or a campaign parameter belongs to whoever sent the
@@ -786,8 +774,7 @@ with sync_playwright() as pw:
                       ("?folder=a-folder-since-renamed", "a folder since renamed"),
                       ("?folder=__proto__", "a prototype name"),
                       ("?folder=constructor", "another one"),
-                      ("?photo=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E", "markup"),
-                      ("#photo=deadbeefdeadbeef", "an old link to something gone")):
+                      ("?photo=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E", "markup")):
         L.goto(base + bad); L.wait_for_timeout(500)
         check(f"{what}: lands on the index with a note, not an error",
               lvis(".psc-fold") == 5 and "no longer in this gallery" in L.inner_text(".psc-toast"),
@@ -795,7 +782,7 @@ with sync_playwright() as pw:
         check(f"{what}: and the dead link is cleared from the address",
               q_() == "" and hash_() == "", q_() + hash_())
     L.goto(base + "#/portal/signup"); L.wait_for_timeout(500)
-    check("a hash that is not ours - Ghost's own portal - is left alone",
+    check("a '#' in the address - Ghost's own portal - is left alone",
           hash_() == "#/portal/signup" and lvis(".psc-fold") == 5, hash_())
 
     print("\n--- a link wins over the remembered view, without replacing it ---")

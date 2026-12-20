@@ -1,0 +1,9 @@
+# Optional: S3-compatible image hosting for the Ghost gallery (--s3-upload).
+# Not needed for scoring, the local report, or publishing to Ghost's storage.
+#
+#     pip install -r requirements-s3.txt
+#
+# 1.36 is the release that lets the publisher ask for checksums only where the
+# S3 API requires them, which is what keeps Backblaze B2 and other
+# S3-compatible services working with current SDKs.
+boto3>=1.36

@@ -118,8 +118,9 @@
 # custom build — so the per-IP layer from SPEC_hearts.md §6.3 is NOT in place.
 # What still applies:
 #
-#   * the per-voter cap inside the service, 60 writes an hour, which is the
-#     limit that actually catches a script since it survives a change of IP
+#   * the per-voter cap inside the service, 60 writes an hour
+#   * its cap on everybody together, 1,000 writes an hour, which holds however
+#     many voters a script pretends to be
 #   * hearting is a toggle, so holding the button down changes nothing
 #
 # For a per-IP layer, a Cloudflare rate limiting rule on /api/hearts* is far

@@ -12,14 +12,16 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("lightbox")
 import photo_scout as ps
 
-T = Path("/tmp/ps_lb")
+T = SCRATCH / "ps_lb"
 shutil.rmtree(T, ignore_errors=True)
 (T / "2011 Wyoming").mkdir(parents=True)
 
 # the library is read-only, so output must live OUTSIDE the fixture
-OUTDIR = Path('/tmp/ps_lb_out')
+OUTDIR = SCRATCH / "ps_lb_out"
 shutil.rmtree(OUTDIR, ignore_errors=True)
 ps.DEFAULT_OUT_DIR = OUTDIR
 
@@ -35,9 +37,9 @@ Image.fromarray(rng.integers(0, 255, (600, 900, 3), dtype=np.uint8)).save(
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": 5.0 + self.n * 0.15, "nima_raw": 5.0,
+        return {"laion_raw": 5.0 + self.n * 0.15, "musiq_raw": 5.0,
                 "subject_score": 90.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 ps.Scorer = FakeScorer
@@ -57,8 +59,8 @@ previews = sorted((out / "previews").glob("*.jpg"))
 check("one preview per image", len(previews) == 6, f"got {len(previews)}")
 sizes = {}
 for p in previews:
-    im = Image.open(p)
-    sizes[p.name] = im.size
+    with Image.open(p) as im:       # closed again: Windows cannot delete an open file
+        sizes[p.name] = im.size
 big = [s for s in sizes.values() if max(s) == ps.PREVIEW_SIZE]
 small = [s for s in sizes.values() if max(s) == 900]
 check(f"large originals downscaled to {ps.PREVIEW_SIZE}px", len(big) == 5, str(sorted(set(big))))
@@ -68,12 +70,12 @@ check("previews are bigger than thumbnails",
 thumbs = sorted((out / "thumbs").glob("*.jpg"))
 check("thumbnails still generated", len(thumbs) == 6, f"got {len(thumbs)}")
 check("thumbs capped at THUMB_SIZE",
-      all(max(Image.open(t).size) <= ps.THUMB_SIZE for t in thumbs))
+      all(max(ps.read_dimensions(t)) <= ps.THUMB_SIZE for t in thumbs))
 
 print("\n=== the helper is gone ===")
 for gone in ("127.0.0.1", "__TOKEN__", "__HELPER__", "/reveal", "/ping", "fetch("):
     check(f"no trace of '{gone}'", gone not in h)
-src = (ROOT / "photo_scout.py").read_text()
+src = (ROOT / "photo_scout.py").read_text(encoding="utf-8")
 for gone in ("def run_serve", "ensure_token", "socketserver", '"--serve"'):
     check(f"source no longer defines {gone}", gone not in src)
 

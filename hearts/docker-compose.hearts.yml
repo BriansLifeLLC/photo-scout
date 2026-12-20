@@ -32,7 +32,8 @@ services:
       # Generate once with:  openssl rand -hex 32
       # Keep it out of this file - put it in the .env beside compose.yml.
       HEARTS_ADMIN_TOKEN: ${HEARTS_ADMIN_TOKEN}
-      HEARTS_WRITE_LIMIT: "60"
+      HEARTS_WRITE_LIMIT: "60"            # likes and unlikes an hour, per visitor
+      HEARTS_TOTAL_WRITE_LIMIT: "1000"    # ... and from everybody together
       HEARTS_THREADS: "4"
     # Hard ceilings, so a bug or a traffic spike in here can never starve Ghost
     # or MySQL on a 2 GB single-core box. Normal use sits around 40 MB; if the

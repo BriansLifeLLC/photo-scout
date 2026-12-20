@@ -2,13 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   schedule:
     # Weekly, so a dependency advisory published after a quiet month still
     # turns up. Most of what this catches will arrive this way, not from a push.
     - cron: "0 6 * * 1"
 
+# Actions are pinned to a commit, not a tag: a tag can be moved to other code,
+# a commit cannot. Dependabot (.github/dependabot.yml) proposes the updates.
 permissions:
   contents: read
 
@@ -16,8 +18,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
@@ -40,20 +42,27 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install pip-audit
         run: pip install pip-audit
 
-      - name: Audit the declared floors
-        # --strict so an advisory fails the run rather than printing a note
-        # nobody reads. If this goes red, requirements.txt needs a new floor.
+      - name: Audit what an install gets, and the floors themselves
+        # Two passes per file. The first resolves the newest versions, which is
+        # what a fresh install receives. The second checks the oldest version
+        # each floor still allows, which is what an existing install may be
+        # sitting on - resolving alone never looks at those. --strict so an
+        # advisory fails the run rather than printing a note nobody reads. If
+        # the second pass goes red, that file needs a new floor.
         run: |
-          pip-audit --strict -r requirements.txt
-          pip-audit --strict -r hearts/requirements.txt
+          for f in requirements.txt requirements-s3.txt hearts/requirements.txt; do
+            pip-audit --strict -r "$f"
+            sed -nE 's/^([A-Za-z0-9_.-]+)>=([^ ,#]+).*/\1==\2/p' "$f" > floors.txt
+            pip-audit --strict --no-deps --disable-pip -r floors.txt
+          done
 
   dependency-review:
     # Pull requests only - it compares the base branch against the head, so
@@ -61,8 +70,8 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/dependency-review-action@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
         with:
           fail-on-severity: moderate
 
@@ -72,54 +81,48 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: github/codeql-action/init@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3  # v4.39.6
         with:
           languages: python
           # The default suite plus the extra queries. This repository is small
           # enough that the wider net costs nothing.
           queries: security-and-quality
-      - uses: github/codeql-action/analyze@v4
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3  # v4.39.6
 
   test:
-    runs-on: ubuntu-latest
+    # Windows as well as Linux: it will not delete or rename a file that is
+    # open, and most people who run this are on it.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install ffmpeg
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
 
       - name: Install the dependencies
         run: |
           pip install -r requirements.txt
+          pip install -r requirements-s3.txt
           pip install -r hearts/requirements.txt
           pip install playwright && playwright install --with-deps chromium
 
       - name: Run the suites
-        # They execute at import rather than defining test functions, so they
-        # are run directly. Every suite runs even after one fails, so a single
-        # run reports everything that is wrong rather than only the first
-        # thing; each suite's output folds into its own section of the log,
-        # and the names of any that failed appear on the run's summary page.
-        run: |
-          failed=""
-          for t in tests/_selftest*.py; do
-            echo "::group::$t"
-            python "$t" || failed="$failed $t"
-            echo "::endgroup::"
-          done
-          if [ -n "$failed" ]; then
-            echo "::error::Suites that failed:$failed"
-            exit 1
-          fi
-
-      - name: The generated variant must match its generator
-        # photo_scout_strong_top.py is derived from photo_scout.py. A hand-edit
-        # would be silently overwritten, so catch it here instead.
-        run: |
-          cp photo_scout_strong_top.py /tmp/committed.py
-          python _make_variant.py
-          diff -u /tmp/committed.py photo_scout_strong_top.py
+        # Every suite runs even after one fails, so a single run reports
+        # everything that is wrong. Here everything a suite needs is installed,
+        # so something missing is a failure rather than a skip.
+        env:
+          PHOTO_SCOUT_TESTS_STRICT: "1"
+        run: python tests/run_all.py

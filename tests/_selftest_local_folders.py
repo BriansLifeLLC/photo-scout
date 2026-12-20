@@ -23,12 +23,14 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from playwright.sync_api import sync_playwright
 
 # The suites live in tests/ but import the scripts from the repository root,
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("local_folders")
 
 import photo_scout as ps                     # noqa: E402
 
@@ -44,7 +46,7 @@ def check(label, cond, extra=""):
 # that must merge into its parent, a one-photograph shoot, and something loose
 # at the root.
 # ---------------------------------------------------------------------------
-LIB = Path("/tmp/ps_lf"); OUT = Path("/tmp/ps_lf_out")
+LIB = SCRATCH / "ps_lf"; OUT = SCRATCH / "ps_lf_out"
 for d in (LIB, OUT):
     shutil.rmtree(d, ignore_errors=True)
 
@@ -80,11 +82,11 @@ for folder, count in SPEC:
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
         aes = float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1))
-        return {"aesthetic_raw": aes,
-                "nima_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
+        return {"laion_raw": aes,
+                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
                 "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 
@@ -114,6 +116,7 @@ check("a photograph at the library root is Unfiled",
       ps.folder_group("") == ps.UNFILED_GROUP)
 
 print("\n=== in a browser ===")
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     errors = []
@@ -130,6 +133,15 @@ with sync_playwright() as pw:
         return P.eval_on_selector_all(sel, "e => e.length")
     def sorts():
         return P.eval_on_selector_all("#sort option", "e => e.map(x => x.value)")
+
+    print("\n--- the view link, in a folder and on the flat page")
+    for enter in (".fold", '#views [data-view="all"]'):
+        P.click(enter); P.wait_for_timeout(300)
+        P.click("#grid .card:not(.hidden) a[data-view]"); P.wait_for_timeout(200)
+        check(f"it opens the photograph after clicking {enter}",
+              P.evaluate("document.getElementById('lb').classList.contains('open')"))
+        P.keyboard.press("Escape"); P.wait_for_timeout(100)
+        P.evaluate("localStorage.clear()"); P.reload(); P.wait_for_timeout(400)
 
     print("\n--- the index")
     check("the report opens on the folder index",

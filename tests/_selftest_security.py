@@ -23,6 +23,9 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("security")
 sys.path.insert(0, str(ROOT / "hearts"))
 
 import photo_scout as ps                               # noqa: E402
@@ -57,7 +60,7 @@ check("ensure_ascii=False keeps it literal, still escaped",
 
 # ---------------------------------------------------------------------------
 print("\n=== the local report cannot be broken out of by a tag file ===")
-LIB = Path("/tmp/sec_lib"); OUT = Path("/tmp/sec_out")
+LIB = SCRATCH / "sec_lib"; OUT = SCRATCH / "sec_out"
 for d in (LIB, OUT):
     shutil.rmtree(d, ignore_errors=True)
 LIB.mkdir(parents=True)
@@ -87,9 +90,9 @@ if os.name != "nt":
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": 5.0 + self.n * 0.1, "nima_raw": 5.0,
+        return {"laion_raw": 5.0 + self.n * 0.1, "musiq_raw": 5.0,
                 "subject_score": 90.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
 
@@ -100,38 +103,13 @@ buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     ps.main(["--root", str(LIB), "--out", str(OUT)])
 
-# A hand-edited tags.json is an ordinary thing to have; a hostile one is the
-# same file with a different key. The report must survive both identically.
-tags_file = OUT / ps.TAGS_FILE
-entries = {str(folder / "DSC_0000.JPG") + "</script><b>": ["Unknown"]}
-if hostile_file:
-    entries[str(hostile_file)] = ["Lake"]
-tags_file.write_text(json.dumps(entries), encoding="utf-8")
-
-buf = io.StringIO()
-with contextlib.redirect_stdout(buf):
-    ps.main(["--root", str(LIB), "--out", str(OUT), "--report-only"])
-
 report = (OUT / "report.html").read_text(encoding="utf-8")
-block = re.search(r"const TAGS = (.*?);\n", report, re.S)
-check("the report embeds a TAGS block", block is not None)
-if block:
-    raw, parsed = block.group(1), json.loads(block.group(1))
-    check("the block cannot be closed early",
-          "</" not in raw and "<!--" not in raw, raw[:200])
-    check("a key for no photograph in the report is dropped outright",
-          not any("<b>" in k for k in parsed), str(list(parsed))[:200])
-    if hostile_file:
-        check("a real photograph with that name keeps its tags",
-              parsed.get(str(hostile_file)) == ["Lake"], str(list(parsed))[:200])
-        # Inside the JSON block a bare '<' is inert text - only '</' and '<!--'
-        # matter there, and both are gone. In the markup it must be escaped.
-        markup = report.replace(raw, "")
-        check("and in the markup the name is escaped, not live",
-              "<img src=x" not in markup and
-              "&lt;img src=x onerror=alert(1)&gt;" in markup)
-    else:
-        print("SKIP  this filesystem would not take the hostile file name")
+if hostile_file:
+    check("in the markup the name is escaped, not live",
+          "<img src=x" not in report and
+          "&lt;img src=x onerror=alert(1)&gt;" in report)
+else:
+    print("SKIP  this filesystem would not take the hostile file name")
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +119,7 @@ print("\n=== nor by a folder name ===")
 # file:/// URL. A folder arrives on a disk rather than from the photographer's
 # keyboard, and on Linux and macOS it may legally hold quotes and angle
 # brackets, so each of those three is a place a name could get out.
-EVIL_LIB = Path("/tmp/sec_evil"); EVIL_OUT = Path("/tmp/sec_evil_out")
+EVIL_LIB = SCRATCH / "sec_evil"; EVIL_OUT = SCRATCH / "sec_evil_out"
 for d in (EVIL_LIB, EVIL_OUT):
     shutil.rmtree(d, ignore_errors=True)
 
@@ -205,39 +183,99 @@ else:
     check("and in the markup the names are escaped, not live",
           "&lt;img src=x onerror=" in markup)
 
-    from playwright.sync_api import sync_playwright        # noqa: E402
-    dialogs, page_errors = [], []
-    with sync_playwright() as _pw:
-        _br = _pw.chromium.launch()
-        _pg = _br.new_context().new_page()
-        _pg.on("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
-        _pg.on("pageerror", lambda e: page_errors.append(str(e)))
-        _pg.goto((EVIL_OUT / "report.html").resolve().as_uri())
-        _pg.wait_for_timeout(700)
-        seen = _pg.evaluate("""() => ({
-            pwned: window.PWNED ?? null,
-            scripts: document.querySelectorAll('script').length,
-            strayImgs: [...document.querySelectorAll('img')]
-                         .filter(i => i.getAttribute('src') === 'x').length,
-            tiles: document.querySelectorAll('.fold').length,
-            // A label must be TEXT. Any element inside one means a name was
-            // parsed as markup rather than written as characters.
-            labelKids: [...document.querySelectorAll('.fold .foldname')]
-                         .reduce((n, e) => n + e.children.length, 0)})""")
-        check("nothing in a folder name executed", seen["pwned"] is None,
-              str(seen["pwned"]))
-        check("the page has exactly its own one script", seen["scripts"] == 1,
-              str(seen["scripts"]))
-        check("no element was smuggled in", seen["strayImgs"] == 0)
-        check("the index still built every tile", seen["tiles"] == len(made),
-              f"{seen['tiles']} of {len(made)}")
-        check("and every label is text, not markup", seen["labelKids"] == 0)
-        _pg.click(".fold"); _pg.wait_for_timeout(400)
-        check("a folder still opens", _pg.eval_on_selector_all(
-            ".card", "e => e.length") > 0)
-        check("no dialog was raised", not dialogs, str(dialogs[:2]))
-        check("and no page errors", not page_errors, "; ".join(page_errors[:2]))
-        _br.close()
+    sync_playwright = _tools.find_browser()
+    if sync_playwright:
+        dialogs, page_errors = [], []
+        with sync_playwright() as _pw:
+            _br = _pw.chromium.launch()
+            _pg = _br.new_context().new_page()
+            _pg.on("dialog", lambda d: (dialogs.append(d.message), d.dismiss()))
+            _pg.on("pageerror", lambda e: page_errors.append(str(e)))
+            _pg.goto((EVIL_OUT / "report.html").resolve().as_uri())
+            _pg.wait_for_timeout(700)
+            seen = _pg.evaluate("""() => ({
+                pwned: window.PWNED ?? null,
+                scripts: document.querySelectorAll('script').length,
+                strayImgs: [...document.querySelectorAll('img')]
+                             .filter(i => i.getAttribute('src') === 'x').length,
+                tiles: document.querySelectorAll('.fold').length,
+                // A label must be TEXT. Any element inside one means a name was
+                // parsed as markup rather than written as characters.
+                labelKids: [...document.querySelectorAll('.fold .foldname')]
+                             .reduce((n, e) => n + e.children.length, 0)})""")
+            check("nothing in a folder name executed", seen["pwned"] is None,
+                  str(seen["pwned"]))
+            check("the page has exactly its own one script", seen["scripts"] == 1,
+                  str(seen["scripts"]))
+            check("no element was smuggled in", seen["strayImgs"] == 0)
+            check("the index still built every tile", seen["tiles"] == len(made),
+                  f"{seen['tiles']} of {len(made)}")
+            check("and every label is text, not markup", seen["labelKids"] == 0)
+            _pg.click(".fold"); _pg.wait_for_timeout(400)
+            check("a folder still opens", _pg.eval_on_selector_all(
+                ".card", "e => e.length") > 0)
+            check("no dialog was raised", not dialogs, str(dialogs[:2]))
+            check("and no page errors", not page_errors, "; ".join(page_errors[:2]))
+            _br.close()
+
+print("\n=== a name that looks like one of the report's placeholders ===")
+# Names any system allows, Windows included. Filled in one at a time, the first
+# would have the folder list written into the middle of its card, and the second
+# would then be markup there.
+PLIB, POUT = SCRATCH / "ph_lib", SCRATCH / "ph_out"
+for folder, name in (("x onmouseover=window.PWNED=9 y", "a.jpg"), ("z", "__GROUPS_JSON__.jpg"),
+                     ("__TAGS_JSON__", "__CARDS__.jpg")):
+    (PLIB / folder).mkdir(parents=True, exist_ok=True)
+    Image.fromarray(rng.integers(0, 255, (10, 15, 3), dtype=np.uint8)) \
+         .resize((800, 560), Image.BICUBIC).save(PLIB / folder / name, "JPEG")
+with contextlib.redirect_stdout(io.StringIO()):
+    ps.main(["--root", str(PLIB), "--out", str(POUT)])
+from html.parser import HTMLParser                     # noqa: E402
+class Attrs(HTMLParser):
+    found, names = [], []
+    def handle_starttag(self, tag, attrs):
+        self.found += [k for k, _ in attrs if k.startswith("on")]
+        self.names += [v for k, v in attrs if k == "data-name"]
+page = Attrs()
+page.feed((POUT / "report.html").read_text(encoding="utf-8"))
+check("no event handler got into the page", not page.found, str(page.found))
+check("and the names are shown as they are",
+      sorted(page.names) == ["__CARDS__.jpg", "__GROUPS_JSON__.jpg", "a.jpg"], str(page.names))
+
+print("\n=== a spreadsheet never runs a name as a formula ===")
+FLIB, FOUT = SCRATCH / "csv_lib", SCRATCH / "csv_out"
+(FLIB / "=1+1").mkdir(parents=True)
+for name in ("@SUM(A1).jpg", "-2+3.jpg"):
+    shutil.copy(PLIB / "z" / "__GROUPS_JSON__.jpg", FLIB / "=1+1" / name)
+with contextlib.redirect_stdout(io.StringIO()):
+    ps.main(["--root", str(FLIB), "--out", str(FOUT)])
+import csv                                             # noqa: E402
+with open(FOUT / "report.csv", encoding="utf-8-sig") as fh:
+    rows = list(csv.DictReader(fh))
+check("names and folders that start like one are quoted",
+      {r["filename"] for r in rows} == {"'@SUM(A1).jpg", "'-2+3.jpg"}
+      and {r["folder"] for r in rows} == {"'=1+1"}, str([(r["folder"], r["filename"]) for r in rows]))
+check("numbers are left as numbers", all(float(r["composite"]) >= 0 for r in rows))
+
+print("\n=== only image formats are opened, whatever a file is called ===")
+from PIL import EpsImagePlugin                         # noqa: E402
+fake = SCRATCH / "postscript.jpg"
+fake.write_bytes(b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 600 600\n%%EndComments\nshowpage\n%%EOF\n")
+ran, real_gs = [], EpsImagePlugin.Ghostscript
+EpsImagePlugin.Ghostscript = lambda *a, **k: ran.append(1) or Image.new("RGB", (600, 600)).im
+try:
+    ps.load_image(fake)
+    opened = True
+except OSError:
+    opened = False
+finally:
+    EpsImagePlugin.Ghostscript = real_gs
+check("PostScript named .jpg is refused, and never reaches Ghostscript", not opened and not ran)
+check("and its size is unknown rather than guessed", ps.read_dimensions(fake) is None)
+mpo = SCRATCH / "multi.jpg"
+frame = Image.new("RGB", (900, 600), (90, 80, 70))
+frame.save(mpo, "MPO", save_all=True, append_images=[frame])
+check("a camera's multi-picture JPEG still opens", ps.load_image(mpo).info["psc_native"] == (900, 600))
 
 # The tile color is written into the stylesheet, so it is the other new way in.
 print("\n=== the folder outline cannot carry CSS ===")
@@ -265,7 +303,7 @@ check("with a sentence, not a traceback",
 print("\n=== the model checkpoint is pinned ===")
 # A checkpoint is loaded into a model, not merely read, so it is the one
 # download worth verifying. file:// stands in for the real host.
-SRC = Path("/tmp/sec_dl"); shutil.rmtree(SRC, ignore_errors=True); SRC.mkdir()
+SRC = SCRATCH / "sec_dl"; shutil.rmtree(SRC, ignore_errors=True); SRC.mkdir()
 good = SRC / "good.bin"; good.write_bytes(b"a genuine checkpoint")
 GOOD_SHA = ps.sha256_file(good)
 dest = SRC / "cached.bin"
@@ -294,9 +332,80 @@ except ps.ChecksumMismatch as exc:
     check("an oversized download is cut off", "ceiling" in str(exc))
 check("and leaves nothing behind either", not dest.exists())
 
+try:
+    ps.download_verified((SRC / "gone.bin").as_uri(), dest, GOOD_SHA, 1 << 20)
+    check("a failed download says what could not be fetched", False)
+except ps.ModelUnavailable as exc:
+    check("a failed download says what could not be fetched", "gone.bin" in str(exc))
+check("and leaves nothing behind", not dest.exists() and not list(SRC.glob("*.part")))
+
+
+def unavailable(*args, **kwargs):
+    raise ps.ModelUnavailable("could not download https://example.test/model.pth")
+
+
+_run_scoring, ps.run_scoring = ps.run_scoring, unavailable
+buf = io.StringIO()
+try:
+    with contextlib.redirect_stdout(buf):
+        rc = ps.main(["--root", str(LIB), "--out", str(OUT)])
+finally:
+    ps.run_scoring = _run_scoring
+check("a run that cannot get its models stops with a sentence, not a traceback",
+      rc == 1 and "could not download https://example.test/model.pth" in buf.getvalue()
+      and "internet connection" in buf.getvalue() and "Traceback" not in buf.getvalue(),
+      f"rc={rc}")
+
 check("the pinned digest is a real sha256",
       re.fullmatch(r"[0-9a-f]{64}", ps.LAION_WEIGHTS_SHA256) is not None,
       ps.LAION_WEIGHTS_SHA256)
+
+print("\n=== MUSIQ's checkpoint is verified before it is read ===")
+check("its pinned digest is a real sha256",
+      re.fullmatch(r"[0-9a-f]{64}", ps.MUSIQ_WEIGHTS_SHA256) is not None)
+MUSIQ_DIR = SRC / "musiq"
+_url, _sha = ps.MUSIQ_WEIGHTS_URL, ps.MUSIQ_WEIGHTS_SHA256
+ps.MUSIQ_WEIGHTS_URL, ps.MUSIQ_WEIGHTS_SHA256 = good.as_uri(), GOOD_SHA
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = ps.musiq_weights(MUSIQ_DIR)
+    check("fetched and verified into the cache folder",
+          got == MUSIQ_DIR / ps.MUSIQ_WEIGHTS_FILE and got.read_bytes() == good.read_bytes())
+    got.write_bytes(b"a tampered checkpoint")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        again = ps.musiq_weights(MUSIQ_DIR)
+    check("a cached copy that fails the check is discarded and fetched again",
+          again.read_bytes() == good.read_bytes() and "discarding" in buf.getvalue())
+    again.unlink()
+    ps.MUSIQ_WEIGHTS_SHA256 = "0" * 64
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ps.musiq_weights(MUSIQ_DIR)
+        check("a source that does not match is refused", False)
+    except ps.ChecksumMismatch as exc:
+        check("a source that does not match is refused, naming its own override",
+              "PHOTO_SCOUT_MUSIQ_SHA256" in str(exc))
+    check("and nothing is left to load", not (MUSIQ_DIR / ps.MUSIQ_WEIGHTS_FILE).exists())
+    if _tools.have("torch"):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            none = ps.load_musiq_model("cpu", MUSIQ_DIR)
+        check("a refused checkpoint means no MUSIQ, said plainly, not a crash",
+              none is None and "failed verification" in buf.getvalue()
+              and "Continuing without MUSIQ" in buf.getvalue())
+finally:
+    ps.MUSIQ_WEIGHTS_URL, ps.MUSIQ_WEIGHTS_SHA256 = _url, _sha
+
+if _tools.have("torch"):
+    import musiq  # noqa: E402
+    pickled = SRC / "pickled.npz"
+    np.savez(pickled, **{"opt/target/head/kernel": np.array([object()], dtype=object)})
+    try:
+        musiq.load_musiq(pickled)
+        check("a checkpoint holding pickled objects is refused", False)
+    except ValueError as exc:
+        check("a checkpoint holding pickled objects is refused", "pickle" in str(exc).lower(), str(exc))
 
 
 print("\n=== plaintext endpoints ===")
@@ -338,14 +447,62 @@ os.environ.pop("HEARTS_ADMIN_TOKEN", None)
 os.environ.pop("GHOST_ADMIN_KEY", None)
 
 
+print("\n=== a redirect never carries a key to another site ===")
+import http.server                                     # noqa: E402
+import threading                                       # noqa: E402
+seen = []
+class Elsewhere(http.server.BaseHTTPRequestHandler):
+    def reply(self):
+        seen.append((self.path, self.headers.get("Authorization"), self.headers.get("X-Admin-Token")))
+        self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+    do_GET = do_POST = reply
+    def log_message(self, *a): pass
+class Site(Elsewhere):
+    def reply(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path.startswith("/ghost/api/admin/pages/slug/here"):
+            to = "/moved"
+        elif self.path == "/moved":
+            return Elsewhere.reply(self)
+        else:
+            to = f"http://127.0.0.1:{other.server_port}/stolen"
+        self.send_response(302); self.send_header("Location", to); self.end_headers()
+    do_GET = do_POST = reply
+other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+for srv in (other, site):
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+SITE = f"http://127.0.0.1:{site.server_port}"
+client = pg.GhostClient(SITE, "6" * 24 + ":" + "a" * 64)
+try:
+    client.find_page("photos")
+    said = ""
+except pg.GhostError as exc:
+    said = str(exc)
+check("Ghost's key is not sent on", not seen, str(seen))
+check("and the message names the address", f":{other.server_port}" in said and "not sent" in said, said)
+class HeartArgs:
+    site, hearts_url, hearts_token, user_agent = SITE, "/api/hearts", "t" * 32, "test"
+    hearts_register_only = False
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    pg.register_hearts(HeartArgs, [])
+check("nor is the heart token", not seen and "not sent" in buf.getvalue(), buf.getvalue()[-300:])
+client.find_page("here")
+check("a redirect within the site still works", [p for p, *_ in seen] == ["/moved"], str(seen))
+for srv in (other, site):
+    srv.shutdown(); srv.server_close()
+
+
 # ---------------------------------------------------------------------------
 print("\n=== the heart service ===")
-DB = Path("/tmp/sec_hearts/hearts.sqlite3")
+DB = SCRATCH / "sec_hearts/hearts.sqlite3"
 shutil.rmtree(DB.parent, ignore_errors=True)
 os.environ["HEARTS_DB"] = str(DB)
 os.environ["HEARTS_ADMIN_TOKEN"] = "test-admin-token"
 os.environ["HEARTS_MAX_BODY"] = "4096"
 
+_tools.need("flask", ok=ok)
 import app as hearts                                   # noqa: E402
 importlib.reload(hearts)
 hearts.init_db()

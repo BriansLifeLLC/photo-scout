@@ -11,8 +11,8 @@ is named. Bugs belong in the issue tracker.
 ## Scoring
 
 **These are ranking tools, not judges.** No model knows which of your photographs
-is the good one. The three axes measure *components* of that judgment and combine
-them; the result is a triage aid for cutting thousands of photographs down to a few
+is the good one. The models measure *components* of that judgment and the script
+combines them; the result is a triage aid for cutting thousands of photographs down to a few
 hundred worth your attention. Use your own eye from there, and don't delete anything
 on the strength of a `PASS`.
 
@@ -21,14 +21,27 @@ saturated, high-contrast, conventionally pretty images. It reliably under-rates
 subtle, minimalist and high-key work — which in fine-art landscape is often the
 strongest work in the folder. This is the single biggest caveat in the project.
 
+**MUSIQ learned from a photography contest site** (AVA, rated by DPChallenge
+members), so it rewards what that community rewarded. Blending it with LAION
+keeps either crowd from deciding alone, but neither is your taste.
+
+**Motion blur is caught only in part.** The sharpness check looks for the
+sharpest detail anywhere in the frame, and blur along one direction leaves the
+detail across it intact, so a shake that moved in one line can read as sharp.
+The motion measure catches much of that, but only on frames that are not clearly
+sharp, and it cannot tell intended motion (a pan, light trails) from an accident
+unless the camera settings point to a tripod. Image stabilization beats the
+1 / focal length rule, so the settings only move the bar; they never flag a
+photo alone. A subject that moved against a sharp background is not detected,
+and neither is focus that landed beside the face. Frames with almost no edges,
+such as fog, an empty sky or a nearly black night scene, are not judged. A
+photograph that is flagged is penalized, not removed.
+
 **Subject score saturates.** On a focused library CLIP recognizes almost
 everything as on-subject, so that axis pins near 100 and adds roughly the same
 constant to every photograph. It carries only 0.15 for that reason. It still does
 real work pushing snapshots and test frames down; it just cannot separate one good
-landscape from another. See README §7.
-
-**Composite scores top out around 70–75, not 100.** A consequence of the above —
-a photograph scoring 74 is not a near-miss, it is close to the ceiling.
+landscape from another. See README §8.
 
 **Scores are not comparable across libraries**, or across recalibrations of the
 same one. Calibration fits the scale to whatever has been scored so far, so a
@@ -45,8 +58,8 @@ in mind. The dimensions are printed on every card, in the lightbox and in the CS
 precisely because the tool is refusing to make that call for you. Sort the CSV by
 `megapixels` if you need a hard cut-off.
 
-**The line under each thumbnail is a readout, not a critique.** It reports the two
-axis scores, the subject CLIP matched, and any quality check the photograph tripped.
+**The line under each thumbnail is a readout, not a critique.** It reports the
+aesthetic score, the subject CLIP matched, and any quality check the photograph tripped.
 Nothing there was written by a model that looked at the picture. For real written
 critique, run a local vision-language model over the shortlist as a second pass.
 
@@ -73,12 +86,21 @@ Two bodies photographing the same scene will not score identically. Where a
 preview is missing or too small, it falls back to a half-resolution demosaic.
 
 **Formats are a fixed list** (see `RAW_EXTENSIONS`, `STD_EXTENSIONS` and
-`VIDEO_EXTENSIONS` at the top of `photo_scout.py`). Notably `.psd` is **not**
-included: a layered composite is finished work, not a candidate for triage.
+`VIDEO_EXTENSIONS` at the top of `photo_scout.py`). Sigma's `.x3f` and GoPro's
+`.gpr` are missing because the RAW library can't read them. Notably `.psd` is
+**not** included: a layered composite is finished work, not a candidate for
+triage.
 
-**Capture dates and times only appear after a rescore.** They are read during
-scoring, so an existing database shows blanks until `--force` or `--reset`. Pixel
-dimensions behave the same way.
+**HDR HEIF files are read without tone mapping.** 10-bit HEIF is brought down to
+8 bits like everything else, which suits ordinary files. An HDR one — Canon
+writes HEIF only in HDR PQ mode, and Sony can write HLG — comes out flatter and
+duller than it looks on an HDR screen, and scores lower for it. Where the camera
+also wrote a RAW, score that.
+
+**A Live Photo clip is recognized by its name and length.** A `.mov` of four
+seconds or less beside a `.heic`, `.heif`, `.jpg` or `.jpeg` of the same name is
+skipped. A short clip you shot yourself and happened to name after a photograph
+would be skipped too; `LIVE_PHOTO_MAX_SECONDS = 0` turns this off.
 
 **The size floor is a blunt instrument.** Anything whose shorter side is under
 `--min-edge` (500px by default) is not scored at all. It is aimed at icons, emoji,
@@ -88,7 +110,7 @@ early digital camera. Nothing warns you which of the skipped files were which �
 count is all you get. Lower the floor, or pass `--min-edge 0`, if your library has
 that kind of material in it.
 
-**RAW files bypass the floor entirely.** Reading dimensions out of a NEF costs more
+**RAW files bypass the floor entirely.** Reading dimensions out of a RAW file costs more
 than the check saves on a run that walks the whole library, so RAW is admitted
 unchecked and only caught after decoding. In practice no camera writes one near the
 floor, but a tiny RAW would still cost a full decode before being dropped.
@@ -114,14 +136,14 @@ dimensions beside it are what tell you whether that matters. Clips under
 stand for 8-bit depth, chroma subsampling, inter-frame compression and motion blur —
 real deficits that a downscaled proxy hides from the models. Nobody has calibrated
 that number against licensing outcomes; it is sized to half a verdict band. Set it
-to 0 and `--recompute` if you would rather judge frames on the picture alone.
+to 0 if you would rather judge frames on the picture alone; the next run applies it.
 
 **No ffmpeg, no video.** The script says so and processes stills only rather than
 failing.
 
-**Very short clips** — shorter than half the sampling interval — used to yield no
-frames at all. There is now a midpoint fallback and a tail frame, but a two-second
-clip still gives you very little to choose from.
+**Very short clips give little to choose from.** A clip shorter than half the
+sampling interval still yields a midpoint frame and a tail frame, but a two-second
+clip has little more to offer than that.
 
 ---
 
@@ -130,13 +152,15 @@ clip still gives you very little to choose from.
 **Photographs that have moved or been deleted drop out of the report.** The
 database records each file's path at scoring time, so the report checks whether
 each file is still there. This is what makes hiding work on already-scored
-photographs (README §10), and it means a report never lists pictures that are not
+photographs (README §11), and it means a report never lists pictures that are not
 in your library. Their rows stay in the database, so moving a folder back restores
 them with no rescore.
 
 **If the library is unreachable** — an unplugged drive, an unmounted share — that
 check is skipped entirely and the report is built from the database alone, with a
 note saying so. Better than reporting that your entire library has vanished.
+Publishing is stricter: `photo_scout_ghost.py` refuses to publish until the library
+can be reached, so a hidden folder can never reach the gallery that way.
 
 ---
 
@@ -144,8 +168,10 @@ note saying so. Better than reporting that your entire library has vanished.
 
 **Tags live in the browser**, in `localStorage`. They are per browser and per
 device: tags added on a laptop do not appear on a phone, and clearing site data
-loses anything not exported. Press **Save tags** to download `tags.json` and drop
-it in the output directory to bake it into future reports.
+loses anything not exported. Press **Save tags** to download a copy as
+`tags.json`. **Load tags** brings it back. Put it in the output directory only if you want
+the tags in the CSV files. Git ignores that file,
+because it lists each photograph's full path, so back it up by copying it elsewhere.
 
 This is deliberate — tags are one person's private annotations, and a database
 would mean running a server.
@@ -165,10 +191,16 @@ pool can inflate the numbers. Defending properly would mean CAPTCHAs or accounts
 which cost more in friction than the data is worth. What is stopped: accidental
 double-counting, holding the button down, and casual gaming from one browser.
 
+**A flood of likes shuts everyone out until it passes.** The service accepts 1,000
+likes and unlikes an hour from all visitors together (`HEARTS_TOTAL_WRITE_LIMIT`), so
+that a script can't fill the disk. While one is using them up, nobody else's likes
+are saved. Counts already stored, and the gallery, are unaffected.
+
 **Standard Caddy has no rate limiter** (the module needs a custom build), so the
 per-IP layer described in `SPEC_hearts.md` §6.3 is absent on a Caddy deployment.
-The per-voter cap inside the service — 60 writes an hour — still applies, and it
-is the limit that actually catches a script, since it survives a change of address.
+The service's own caps still apply: 60 writes an hour per voter, and 1,000 from
+everybody together. The second is the one that holds against a script, which can
+make up a new voter for every request.
 A CDN rate-limiting rule on `/api/hearts*` is the easy way to add the missing layer.
 
 ---
@@ -180,25 +212,36 @@ referenced**, and its Admin API is upload-only — no list, no delete
 ([API reference](https://docs.ghost.org/admin-api)). This has been an open request
 for years ([forum thread](https://forum.ghost.org/t/remove-old-unused-images/1197)).
 
-Republishing never orphans anything: filenames derive from a hash of each
-photograph's relative path, so the same photograph always overwrites the same file,
-and a full rescore re-uploads nothing whose content has not changed. Orphans appear
-only when a photograph leaves the shortlist or is hidden.
+Unused copies build up when a photograph leaves the shortlist or is hidden, when a
+gallery moves to a bucket, and when an edited photograph is uploaded again: Ghost
+gives the new upload a new name (`psc-<hash>-p-1.jpg`) and keeps the old one.
 
-Three ways to clear them, on a self-hosted install:
+**`--ghost-cleanup` clears them on a self-hosted Ghost installed with Docker**
+(README section 12). Its limits:
 
-- **Delete from `content/images/` directly.** Every file this tool uploads is named
-  `psc-<hash>-t.jpg` or `psc-<hash>-p.jpg`, so they are easy to isolate from
-  anything Ghost or you uploaded by hand.
-- **[`ghost-purge-images`](https://github.com/growblog/ghost-purge-images)**, a
-  third-party CLI that scans posts and pages and purges the rest. Verify it against
-  your Ghost version and run it in report mode first.
-- **`publish.sqlite3`** records every upload this tool has made. Comparing it
-  against the current shortlist gives the orphan set exactly, with no scanning and
-  no false positives.
+- It works through a script you run on the server, so it needs a shell there, as
+  a user who can use Docker and change Ghost's content folder (or `sudo`), and
+  Ghost's Docker layout, where the content folder is a folder on the
+  server. Other kinds of install are not supported.
+- What is in use is read when `list` runs. The script never moves anything uploaded
+  after that, but if the posts change in between — a gallery moved back to Ghost,
+  say — write the script again.
+- It recognizes Photo Scout's uploads by name. A file you uploaded yourself named
+  exactly like one, `psc-` then 16 hex digits then `-t` or `-p`, would be treated
+  as one of them.
+- Restoring an older version of a post from Ghost's history can bring back a
+  reference to a moved image. `restore.sh` in the quarantine folder puts the files
+  back.
+- A CDN in front of Ghost can keep serving moved images from its cache until it is
+  purged. `forget` keeps them on record until the site really answers "not found".
+- The upload record does not note which Ghost site an upload went to. Publishing to
+  more than one Ghost site from one computer, `forget` against one site also drops
+  the other's uploads from the record, and the next publish there uploads them
+  again — a duplicate, not a broken page.
 
-**Ghost(Pro) users have no filesystem access**, so the first option is unavailable
-and the third is the practical route.
+**Ghost(Pro) gives no access to the server's files, so uploads there cannot be
+removed at all.** Use `--s3-upload` from the start: images in a bucket can be listed
+and removed with `--s3-delete`.
 
 **Page access protects the page, not the photographs.** `--access`, like the
 page's access setting in Ghost admin, keeps signed-out visitors from opening the
@@ -206,9 +249,40 @@ gallery, but Ghost serves every uploaded image to anyone with its address. A
 member can pass on an image link or a saved copy, and nothing revokes it
 afterward. The addresses are hard to stumble on but not secret: file names come
 from a hash of each photograph's relative path, and the public heart counts
-list the IDs of hearted photographs. Gating the images themselves takes a check
-in front of Ghost, such as a Cloudflare Worker or a proxy auth rule, and isn't
-built in. See [Members-only galleries](README.md#members-only-galleries).
+list the IDs of hearted photographs. To gate the images themselves, host them
+in a bucket with `--s3-upload` behind the image Worker. See
+[Members-only galleries](README.md#members-only-galleries).
+
+**With `--s3-upload`, access to the photographs follows Ghost within the hour,
+not instantly.** A visitor's pass lasts an hour, so a member who cancels, or a
+gallery restricted after a visit began, keeps working for that visitor until the
+pass runs out. `PASS_TTL` in the Worker shortens it, at the cost of asking Ghost
+more often. A member can still save or screenshot what they are allowed to see.
+
+**The image Worker limits how often one address can make it ask Ghost**, to 60 times
+a minute, so that made-up gallery names can't be used to load your site. The count is
+kept per running copy of the Worker, so it slows a flood rather than stopping it; a
+Cloudflare rate-limiting rule on `/psc-img/*` is the firmer answer.
+
+**The image Worker counts every photograph.** Cloudflare bills a Worker request
+whether or not the image came from its cache, so the free plan's 100,000 requests
+a day covers roughly a thousand gallery visits. Past that, photographs stop
+loading until the next day unless the account is on the paid plan.
+
+**Images no longer used stay in the bucket until you remove them.** A photograph
+that leaves the shortlist, is hidden or is edited leaves its old file behind, and the
+run says how many there are. `--s3-delete` removes them, one gallery at a time. It
+never touches another gallery's folder, so the folder of a gallery deleted from
+Ghost is yours to remove in the bucket.
+
+**`--s3-delete delete` and `force` can't be undone.** They erase every version of a
+file at once. `soft` can be undone only where the bucket keeps versions, and only
+until its lifecycle rule erases them; on a bucket that keeps none, `soft` is
+permanent too. With `--yes`, none of them ask first.
+
+**Removing files takes effect at once.** A visitor who opened the gallery before you
+republished may see a broken image for an edited or removed photograph until they
+reload, unless Cloudflare still has a copy cached.
 
 **The published page is a draft by default.** Pass `--status published`, or publish
 it from Ghost admin.
@@ -221,12 +295,17 @@ them.
 
 ## Project
 
-**There is no CI.** The suites in `tests/` are run by hand before a release. See
+**CI covers Linux and Windows, on the CPU.** GitHub Actions runs every suite in
+`tests/` on each push and pull request, and weekly, on Ubuntu and Windows with
+Python 3.12, alongside lint, security scanning and a dependency audit. macOS and
+CUDA are tested only by people running the suites on their own machines. See
 `CONTRIBUTING.md`.
 
 **Model weights are downloaded at first run and carry their own licenses** — CLIP
-from OpenAI, the LAION-Aesthetic head from LAION, NIMA via `pyiqa`. The GPL covers
-this project's code, not those. Check their terms before commercial use.
+from OpenAI, the LAION-Aesthetic head from LAION, MUSIQ from Google Research
+(Apache 2.0). The MIT License covers this project's code, not those, and
+`musiq.py` stays under Apache 2.0 as a port of Google's code. Check their terms
+before commercial use.
 
-**First run needs a network connection** for roughly 1.7 GB of model downloads.
+**First run needs a network connection** for roughly 2 GB of model downloads.
 Everything after that is fully offline.

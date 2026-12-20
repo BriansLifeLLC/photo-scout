@@ -1,7 +1,7 @@
 """
 Video-path verification. Generates real clips with ffmpeg, runs the full
 pipeline over a mixed photo+video library, and checks sampling, timestamp
-accuracy, frame dedup, full-resolution extraction, and v1->v2 DB migration.
+accuracy, frame dedup, full-resolution extraction.
 
 Each clip segment has a known solid color and a white box in a known position,
 so an extracted still can be verified two ways: the color proves the seek
@@ -16,10 +16,14 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("video")
+_tools.need("ffmpeg", "pillow_heif")
 import photo_scout as ps
 
-TMP = Path("/tmp/ps_vid")          # the "library" the script scans
-BUILD = Path("/tmp/ps_vid_build")  # scratch for intermediate segments - MUST be
+TMP = SCRATCH / "ps_vid"          # the "library" the script scans
+BUILD = SCRATCH / "ps_vid_build"  # scratch for intermediate segments - MUST be
                                    # outside TMP, or dedup correctly merges the
                                    # segments with the concatenated clip
 for d in (TMP, BUILD):
@@ -28,7 +32,7 @@ for d in (TMP, BUILD):
     d.mkdir(parents=True)
 
 # the library is read-only, so output must live OUTSIDE the fixture
-OUTDIR = Path('/tmp/ps_vid_out')
+OUTDIR = SCRATCH / "ps_vid_out"
 shutil.rmtree(OUTDIR, ignore_errors=True)
 ps.DEFAULT_OUT_DIR = OUTDIR
 
@@ -61,7 +65,9 @@ for i, (col, bx, by) in enumerate(SEGMENTS):
     parts.append(p)
 
 concat_list = BUILD / "list.txt"
-concat_list.write_text("".join(f"file '{p}'\n" for p in parts))
+# Absolute, with forward slashes, which ffmpeg reads the same way everywhere.
+# A backslashed Windows path in a concat list is not reliably understood.
+concat_list.write_text("".join(f"file '{p.resolve().as_posix()}'\n" for p in parts))
 MULTI = TMP / "2019-07-04 - Canyon Drive" / "CLIP_0001.MP4"
 MULTI.parent.mkdir(parents=True, exist_ok=True)
 # Stamped with a recording time, the way a camera does. CLIP_0002 below is
@@ -91,8 +97,8 @@ print(f"built 2 clips + 3 stills; multi-clip duration "
 # --- stub the models ---------------------------------------------------------
 class FakeScorer:
     def __init__(self, *a, **kw): self.rng = np.random.default_rng(5)
-    def score(self, img):
-        return {"aesthetic_raw": 7.2, "nima_raw": 5.9, "subject_score": 90.0,
+    def score(self, img, detail=None):
+        return {"laion_raw": 7.2, "musiq_raw": 5.9, "subject_score": 90.0,
                 "subject_label": ps.PRIMARY_PROMPTS[0][1], "subject_tier": "primary"}
 ps.Scorer = FakeScorer
 ps.VIDEO_EXTRACT_MIN_SCORE = 0.0      # extract every survivor
@@ -104,30 +110,7 @@ def check(label, cond, extra=""):
     ok &= bool(cond)
     print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
-# --- v1 -> v2 migration ------------------------------------------------------
-print("\n=== migration from a v1 database ===")
 out = OUTDIR
-out.mkdir(parents=True, exist_ok=True)
-v1 = sqlite3.connect(out / "scores.sqlite3")
-v1.executescript("""
-CREATE TABLE photos (path TEXT PRIMARY KEY, rel_path TEXT, folder TEXT, filename TEXT,
- mtime REAL, size INTEGER, phash TEXT, aesthetic_raw REAL, nima_raw REAL,
- subject_score REAL, subject_label TEXT, subject_tier TEXT, sharpness REAL,
- clip_hi REAL, clip_lo REAL, composite REAL, verdict TEXT, note TEXT,
- dup_of TEXT, error TEXT, scored_at REAL);
-INSERT INTO photos (path, folder, filename, composite, verdict, note, phash, mtime, size)
- VALUES ('D:\\old\\LEGACY.NEF','old','LEGACY.NEF',91.5,'TOP PICK','from v1','00ff00ff00ff00ff',1.0,10);
-""")
-v1.commit(); v1.close()
-
-c = ps.Cache(out / "scores.sqlite3")
-cols = {r["name"] for r in c.conn.execute("PRAGMA table_info(photos)")}
-check("new columns added", {"source_type", "source_video", "timestamp_s",
-                            "extracted_path"} <= cols)
-legacy = c.conn.execute("SELECT * FROM photos WHERE filename='LEGACY.NEF'").fetchone()
-check("v1 row preserved", legacy["composite"] == 91.5 and legacy["note"] == "from v1")
-check("v1 row backfilled as photo", legacy["source_type"] == "photo")
-c.conn.close()
 
 # --- full run ----------------------------------------------------------------
 print("\n=== mixed photo + video pass ===")
@@ -135,7 +118,7 @@ rc = ps.main(["--root", str(TMP), "--video-every", str(EVERY)])
 assert rc == 0
 
 db = sqlite3.connect(out / "scores.sqlite3"); db.row_factory = sqlite3.Row
-rows = db.execute("SELECT * FROM photos WHERE filename != 'LEGACY.NEF'").fetchall()
+rows = db.execute("SELECT * FROM photos").fetchall()
 frames = [r for r in rows if r["source_type"] == "video_frame"]
 photos = [r for r in rows if r["source_type"] == "photo"]
 multi = sorted([r for r in frames if r["source_video"] == str(MULTI)],
@@ -242,7 +225,6 @@ check("csv exposes video columns",
 
 # --- resume + --no-video -----------------------------------------------------
 print("\n=== flags ===")
-import io, contextlib
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     ps.main(["--root", str(TMP), "--video-every", str(EVERY)])
@@ -251,7 +233,7 @@ check("re-run rescans nothing", "0 to do" in buf.getvalue(),
 
 buf2 = io.StringIO()
 with contextlib.redirect_stdout(buf2):
-    ps.main(["--root", str(TMP), "--no-video", "--force", "--limit", "3"])
+    ps.main(["--root", str(TMP), "--no-video", "--rescore", "--limit", "3"])
 o = buf2.getvalue()
 check("--no-video hides clips from the walk", "Found 3 images and 0 videos" in o,
       [l for l in o.splitlines() if "Found" in l][0].strip())
@@ -291,31 +273,6 @@ check("an unstamped clip leaves its frames undated rather than inventing one",
       str([u["taken_at"] for u in undated[:3]]))
 _conn.close()
 
-# Frames scored before any of this existed must gain their dates without a
-# re-scan, which is the whole reason the backfill runs from report building.
-print("\n--- backfilling a library scored before dates existed ---")
-_c = sqlite3.connect(OUTDIR / "scores.sqlite3")
-_c.execute("UPDATE photos SET taken_at=NULL WHERE source_type='video_frame'")
-_c.commit(); _c.close()
-_cache = ps.Cache(OUTDIR / "scores.sqlite3")
-_buf = io.StringIO()
-with contextlib.redirect_stdout(_buf):
-    n_dated = ps.backfill_video_dates(_cache)
-check("the backfill dates the frames it can", n_dated == len(frames), str(n_dated))
-check("and says so", "Dated" in _buf.getvalue(), _buf.getvalue()[:120])
-_c = sqlite3.connect(OUTDIR / "scores.sqlite3"); _c.row_factory = sqlite3.Row
-again = list(_c.execute(
-    "SELECT timestamp_s, taken_at FROM photos WHERE source_video=? ORDER BY timestamp_s",
-    (str(MULTI),)))
-check("to exactly what a fresh scan would have written",
-      [a["taken_at"] for a in again] == [f["taken_at"] for f in frames],
-      str([a["taken_at"] for a in again[:3]]))
-_buf2 = io.StringIO()
-with contextlib.redirect_stdout(_buf2):
-    check("and a second pass finds nothing left to do",
-          ps.backfill_video_dates(_cache) == 0)
-_c.close()
-
 # A date is only useful if it reaches the page.
 print("\n--- and it reaches the reports ---")
 _rep = (OUTDIR / "report.html").read_text(encoding="utf-8")
@@ -323,6 +280,145 @@ check("the local report prints the day",
       "July 4, 2019" in _rep)
 check("and the time of day",
       re.search(r"18:2[0-9]", _rep) is not None)
+
+# --- HEIC, HEIF, AVIF and iPhone Live Photos -------------------------------
+print("\n=== HEIC, HEIF and AVIF stills, and Live Photo clips ===")
+LIVE = SCRATCH / "ps_live"
+LIVE_OUT = SCRATCH / "ps_live_out"
+for d in (LIVE, LIVE_OUT):
+    shutil.rmtree(d, ignore_errors=True)
+LIVE.mkdir(parents=True)
+
+def still(path, fmt, seed, date=None):
+    a = np.random.default_rng(seed).integers(0, 255, (6, 9, 3), dtype=np.uint8)
+    im = Image.fromarray(a).resize((900, 600), Image.BICUBIC)
+    exif = im.getexif()
+    if date:
+        exif.get_ifd(0x8769)[36867] = date
+    im.save(path, fmt, quality=90, exif=exif)
+
+def clip(path, seconds, color):
+    ff(["-f", "lavfi", "-i", f"color=c={color}:s=960x720:r=25:d={seconds}",
+        "-vf", "drawbox=x=100:y=100:w=200:h=200:color=white@1:t=fill",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)])
+
+check("pillow-heif is installed, as requirements.txt asks", ps.HEIF_SUPPORT)
+check("Pillow reads AVIF", ps.AVIF_SUPPORT)
+still(LIVE / "IMG_0001.HEIC", "HEIF", 11, "2024:05:01 07:15:00")
+still(LIVE / "CANON_0002.HIF", "HEIF", 12)
+still(LIVE / "SONY_0003.heif", "HEIF", 13)
+still(LIVE / "PHONE_0004.avif", "AVIF", 14)
+still(LIVE / "IMG_0005.JPG", "JPEG", 15)
+clip(LIVE / "IMG_0001.MOV", 3, "0x806040")     # a Live Photo: skipped
+clip(LIVE / "IMG_0005.MOV", 8, "0x406080")     # same name, but a real clip
+clip(LIVE / "IMG_0006.MOV", 3, "0x608040")     # short, but no photograph beside it
+
+probes = []
+_real_probe = ps.probe_duration
+def counting_probe(p):
+    probes.append(p)
+    return _real_probe(p)
+ps.probe_duration = counting_probe
+
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    rc = ps.main(["--root", str(LIVE), "--out", str(LIVE_OUT), "--no-calibrate"])
+check("the run completes", rc == 0, _buf.getvalue()[-300:] if rc else "")
+_db = sqlite3.connect(LIVE_OUT / "scores.sqlite3"); _db.row_factory = sqlite3.Row
+_rows = _db.execute("SELECT * FROM photos").fetchall()
+_photos = {r["filename"]: r for r in _rows if r["source_type"] == "photo"}
+_clips = {Path(r["source_video"]).name for r in _rows if r["source_type"] == "video_frame"}
+for name in ("IMG_0001.HEIC", "CANON_0002.HIF", "SONY_0003.heif", "PHONE_0004.avif"):
+    r = _photos.get(name)
+    check(f"{name} is scored without error",
+          r is not None and r["error"] is None and r["width"] == 900,
+          "" if r is None else str((r["error"], r["width"])))
+check("a HEIC keeps its capture date",
+      _photos.get("IMG_0001.HEIC") is not None
+      and _photos["IMG_0001.HEIC"]["taken_at"] == "2024-05-01 07:15:00",
+      "" if "IMG_0001.HEIC" not in _photos else str(_photos["IMG_0001.HEIC"]["taken_at"]))
+check("a HEIC gets a JPEG preview a browser can show",
+      any(p.suffix == ".jpg" for p in (LIVE_OUT / "previews").rglob("*")))
+check("the Live Photo clip is skipped", "IMG_0001.MOV" not in _clips, str(sorted(_clips)))
+check("and says so", "Skipped 1 Live Photo clips" in _buf.getvalue())
+check("a longer clip sharing a photograph's name is still scored", "IMG_0005.MOV" in _clips)
+check("a short clip with no photograph beside it is still scored", "IMG_0006.MOV" in _clips)
+_db.close()
+
+probes.clear()
+with contextlib.redirect_stdout(io.StringIO()) as _buf2:
+    ps.main(["--root", str(LIVE), "--out", str(LIVE_OUT), "--report-only"])
+    ps.main(["--root", str(LIVE), "--out", str(LIVE_OUT), "--no-calibrate"])
+check("a second run skips it again without measuring it again",
+      "Skipped 1 Live Photo clips" in _buf2.getvalue() and probes == [],
+      str([p.name for p in probes]))
+
+ps.LIVE_PHOTO_MAX_SECONDS = 0
+with contextlib.redirect_stdout(io.StringIO()):
+    ps.main(["--root", str(LIVE), "--out", str(LIVE_OUT), "--no-calibrate"])
+_db = sqlite3.connect(LIVE_OUT / "scores.sqlite3")
+check("LIVE_PHOTO_MAX_SECONDS = 0 scores the clip after all",
+      _db.execute("SELECT COUNT(*) FROM photos WHERE source_video LIKE ?",
+                  ("%IMG_0001.MOV",)).fetchone()[0] > 0)
+_db.close()
+ps.probe_duration = _real_probe
+
+_heif, _avif = ps.HEIF_SUPPORT, ps.AVIF_SUPPORT
+ps.HEIF_SUPPORT = ps.AVIF_SUPPORT = False
+shutil.rmtree(LIVE_OUT)
+with contextlib.redirect_stdout(io.StringIO()) as _buf3:
+    ps.main(["--root", str(LIVE), "--out", str(LIVE_OUT), "--no-calibrate", "--no-video"])
+_db = sqlite3.connect(LIVE_OUT / "scores.sqlite3")
+_n = _db.execute("SELECT COUNT(*) FROM photos").fetchone()[0]
+_db.close()
+check("without a reader, HEIF and AVIF are skipped with one message, not listed as errors",
+      "Skipped 4 HEIC, HEIF or AVIF images" in _buf3.getvalue() and _n == 1,
+      f"{_n} rows")
+ps.HEIF_SUPPORT, ps.AVIF_SUPPORT = _heif, _avif
+shutil.rmtree(LIVE, ignore_errors=True)
+shutil.rmtree(LIVE_OUT, ignore_errors=True)
+
+print("\n=== clips that share a name, change, or have an awkward one ===")
+L2, O2 = SCRATCH / "vid2", SCRATCH / "vid2_out"
+for d in (L2, O2):
+    shutil.rmtree(d, ignore_errors=True)
+def clip(path, color, seconds=1, x=100):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ff(["-f", "lavfi", "-i", f"color=c={color}:s={W}x{H}:r=25:d={seconds}",
+        "-vf", f"drawbox=x={x}:y=100:w=300:h=300:color=white@1:t=fill",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)])
+A, B2 = L2 / "Card A" / "MVI_0001.MP4", L2 / "Card B" / "MVI_0001.MP4"
+clip(A, "0xE02020"); clip(B2, "0x2040E0", x=800)
+PCT = L2 / "Card C" / "take %03d.MP4"
+clip(PCT, "0x20C020", x=450)
+def run2():
+    b = io.StringIO()
+    with contextlib.redirect_stdout(b):
+        ps.main(["--root", str(L2), "--out", str(O2), "--no-calibrate"])
+    c = sqlite3.connect(O2 / "scores.sqlite3"); c.row_factory = sqlite3.Row
+    rows = c.execute("SELECT * FROM photos").fetchall(); c.close()
+    return b.getvalue(), rows
+def middle(row):
+    with Image.open(row["extracted_path"]) as im:
+        return im.convert("RGB").getpixel((W - 5, H - 5))
+_, rows2 = run2()
+by = {r["source_video"]: r for r in rows2}
+check("same-named clips each get their own still",
+      by[str(A)]["extracted_path"] != by[str(B2)]["extracted_path"])
+check("showing its own clip", middle(by[str(A)])[0] > 180 and middle(by[str(B2)])[2] > 180,
+      f"{middle(by[str(A)])} {middle(by[str(B2)])}")
+check("a clip with % in its name gets a still",
+      by[str(PCT)]["extracted_path"] and Path(by[str(PCT)]["extracted_path"]).exists())
+log2, _ = run2()
+check("nothing changed: nothing scored again", "0 to do" in log2)
+clip(A, "0xE0D020", seconds=7)
+log2, rows2 = run2()
+mine = [r for r in rows2 if r["source_video"] == str(A)]
+check("an edited clip is scored again, and only that one", "1 to do" in log2)
+check("with only its new frames left", len(mine) > 1 and len({r["size"] for r in mine}) == 1
+      and mine[0]["size"] == A.stat().st_size, str([r["timestamp_s"] for r in mine]))
+check("and a still of the new version", all(middle(r)[1] > 150 for r in mine if r["extracted_path"])
+      and any(r["extracted_path"] for r in mine))
 
 print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
 sys.exit(0 if ok else 1)

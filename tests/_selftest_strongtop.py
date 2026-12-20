@@ -1,10 +1,9 @@
 """
-Verifies photo_scout_strong_top.py against photo_scout.py on a shared database:
-the shortlist report contains only TOP PICK and STRONG, the removed controls are
-gone, the two scripts don't overwrite each other's outputs, and the original
-script is byte-identical to before.
+Verifies --strong-top against the full report on a shared database: it holds only
+TOP PICK and STRONG, the controls for the other bands are gone, the two reports
+don't overwrite each other, and scoring is the same either way.
 """
-import hashlib, io, contextlib, importlib.util, re, shutil, sqlite3, sys
+import io, contextlib, re, shutil, sqlite3, sys
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -13,21 +12,12 @@ from PIL import Image
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("strongtop")
 
-ORIG_MD5_BEFORE = hashlib.md5((ROOT / "photo_scout.py").read_bytes(),
-                              usedforsecurity=False).hexdigest()
+import photo_scout as ps                        # noqa: E402
 
-def load(name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / f"{name}.py")
-    m = importlib.util.module_from_spec(spec)
-    sys.modules[name] = m
-    spec.loader.exec_module(m)
-    return m
-
-full = load("photo_scout")
-short = load("photo_scout_strong_top")
-
-LIB = Path("/tmp/st_lib"); OUT = Path("/tmp/st_out")
+LIB = SCRATCH / "st_lib"; OUT = SCRATCH / "st_out"
 for d in (LIB, OUT):
     shutil.rmtree(d, ignore_errors=True)
 LIB.mkdir(parents=True)
@@ -44,15 +34,14 @@ base.point(lambda x: min(255, int(x * 1.03))).save(
 
 class FakeScorer:
     def __init__(self, *a, **k): self.n = 0
-    def score(self, img):
+    def score(self, img, detail=None):
         self.n += 1
-        return {"aesthetic_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.5, 3.9, 6.0)),
-                "nima_raw": float(np.clip(4.9 + np.cos(self.n * 1.3) * 0.5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": full.PRIMARY_PROMPTS[0][1],
+        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.5, 3.9, 6.0)),
+                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.3) * 0.5, 3.1, 6.2)),
+                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
                 "subject_tier": "primary"}
-for m in (full, short):
-    m.Scorer = FakeScorer
-    m.DEFAULT_OUT_DIR = OUT
+ps.Scorer = FakeScorer
+ps.DEFAULT_OUT_DIR = OUT
 
 ok = True
 def check(label, cond, extra=""):
@@ -60,17 +49,20 @@ def check(label, cond, extra=""):
     ok &= bool(cond)
     print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
-def run(mod, *a):
+def run(*a):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        rc = mod.main(["--root", str(LIB)] + list(a))
+        rc = ps.main(["--root", str(LIB)] + list(a))
     return rc, buf.getvalue()
 
-print("=== score once with the original, then report with both ===")
-rc, _ = run(full)
-check("original run succeeded", rc == 0)
-rc, log_s = run(short, "--report-only")
+print("=== score once, then make both reports ===")
+rc, _ = run()
+check("full run succeeded", rc == 0)
+full_before = {f: (OUT / f).read_bytes() for f in ("report.html", "report.csv", "shortlist.csv")}
+rc, log_s = run("--report-only", "--strong-top")
 check("shortlist run succeeded", rc == 0)
+check("the full report's files are left exactly as they were",
+      all((OUT / f).read_bytes() == b for f, b in full_before.items()))
 check("shortlist reused the database, scored nothing", "to do" not in log_s or "0 to do" in log_s)
 
 db = sqlite3.connect(OUT / "scores.sqlite3"); db.row_factory = sqlite3.Row
@@ -142,20 +134,13 @@ check("full csv still has everything", len(fullcsv) > len(got), f"{len(fullcsv)}
 
 print("\n=== scoring behavior is unchanged ===")
 scores_before = {r["path"]: r["composite"] for r in rows}
-rc, _ = run(short, "--force")
+rc, _ = run("--rescore", "--strong-top")
 db2 = sqlite3.connect(OUT / "scores.sqlite3"); db2.row_factory = sqlite3.Row
 after = {r["path"]: r["composite"] for r in db2.execute("SELECT * FROM photos WHERE error IS NULL")}
-check("shortlist script scores identically",
+check("--strong-top scores identically",
       all(abs(scores_before[p] - after[p]) < 1e-9 for p in scores_before if p in after),
       f"{len(after)} rows compared")
 check("it can score from scratch too, not just report", rc == 0)
-
-print("\n=== the original script is untouched ===")
-after_md5 = hashlib.md5((ROOT / "photo_scout.py").read_bytes(),
-                        usedforsecurity=False).hexdigest()
-check("photo_scout.py byte-identical", after_md5 == ORIG_MD5_BEFORE, after_md5)
-check("the two scripts differ only where intended",
-      (ROOT / "photo_scout.py").read_text() != (ROOT / "photo_scout_strong_top.py").read_text())
 
 print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
 sys.exit(0 if ok else 1)

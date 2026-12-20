@@ -26,9 +26,9 @@ a heart service you control are enough to demonstrate anything in scope.
 
 ## Supported versions
 
-The `main` branch is the supported version. Photo Scout is not released on a
-schedule and has no long-term support branches; fixes land on `main` and that is
-where to get them.
+Photo Scout is in public beta. The latest release and the `main` branch are
+supported. There is no release schedule and there are no long-term support
+branches; fixes land on `main` and go out in the next release.
 
 ---
 
@@ -52,6 +52,28 @@ page embed data derived from your file names, folder names and tags. Any input
 that escapes into executable markup — script injection, event handlers, markup
 breaking out of an attribute or a data block — is in scope.
 
+**The image Worker (`worker/images.js`).** Optional, and only where it is
+deployed, but it is the access control for galleries hosted with `--s3-upload`.
+Anything that gets a photograph out of it for a visitor Ghost would not show
+the gallery to, makes it fetch from the bucket anything other than a gallery
+photograph or a setup-check file, forges or stretches a pass, carries cookies
+to Ghost beyond Ghost's own, or reveals its keys is in scope.
+
+**The S3 publish path (`photo_scout_s3.py`).** Anything that makes the publisher:
+
+- leak the bucket key;
+- write outside the bucket folder named by `--s3-upload`;
+- upload content the operator did not intend to publish;
+- delete or erase, through `--s3-delete`, anything outside the gallery's own folder
+  and the `--s3-check` folder, anything the published gallery shows, or anything at
+  all without the operator's yes.
+
+**The Ghost cleanup (`photo_scout_ghost_cleanup.py`).** It writes a script run
+on the server, sometimes with `sudo`. Anything that makes that script move or change a file
+that is not one of Photo Scout's uploads, move one a post or page uses, delete
+anything, write outside the folder it is run from and Ghost's content folder, or
+act without the operator's yes is in scope.
+
 **The link-preview Worker (`worker/`).** Optional, and only where it is
 deployed, but it rewrites a response on its way to a visitor. Anything that
 lets a crafted link inject markup into the page, make the Worker fetch or
@@ -73,7 +95,8 @@ count. This is a popularity signal on a photo gallery, not a ballot — the cost
 real identity was not worth what it buys. Reports that amount to "the counts can
 be gamed" describe intended behavior and are already in LIMITATIONS.md. A way to
 crash the service, exhaust its disk, or read the admin-only data through the
-public endpoints is a different matter and *is* in scope.
+public endpoints is a different matter and *is* in scope. (Writes are capped at
+1,000 an hour from everybody together for that reason.)
 
 **Deployment mistakes.** Publishing the heart service on `0.0.0.0` instead of
 loopback, leaving `HEARTS_ADMIN_TOKEN` unset, or committing a key to a repository
@@ -83,17 +106,21 @@ the safe defaults; if one of *those* is wrong, that is a bug and worth reporting
 **Scoring accuracy.** A model that misjudges a photograph is a limitation, not a
 vulnerability.
 
-**The decoders themselves.** Photo Scout hands your files to ffmpeg, Pillow and
-LibRaw — hundreds of thousands of lines of native parsing code, and the largest
-attack surface here by some distance. A malicious video or image that exploits
-one of them runs with whatever privileges Photo Scout has. This is inherent to
-processing media and is not something this project can fix; the response is to
-keep those three current, which is why the version floors are what they are. If
-you are ever scoring files from someone you do not trust, run it somewhere
-disposable. Photo Scout itself is not sandboxed and does not claim to be.
+**The decoders themselves.** Photo Scout hands your files to ffmpeg, Pillow,
+LibRaw and libheif — hundreds of thousands of lines of native parsing code, and
+the largest attack surface here by some distance. A malicious video or image
+that exploits one of them runs with whatever privileges Photo Scout has. This is
+inherent to processing media and is not something this project can fix; the
+response is to keep them current, which is why the version floors are what they
+are. If you are ever scoring files from someone you do not trust, run it
+somewhere disposable. Photo Scout itself is not sandboxed and does not claim to
+be. It does refuse images over a billion pixels, so a small file that claims
+enormous dimensions can't exhaust memory. And it opens images only as the formats
+it lists, whatever a file is called, so the rarer decoders Pillow knows, PostScript
+among them, are never reached.
 
-**Third-party code.** Report issues in PyTorch, Pillow, rawpy, Flask, ffmpeg or
-Ghost to those projects. If Photo Scout uses one of them in a way that makes an
+**Third-party code.** Report issues in PyTorch, Pillow, pillow-heif, rawpy, Flask,
+ffmpeg or Ghost to those projects. If Photo Scout uses one of them in a way that makes an
 otherwise harmless flaw exploitable, that part is ours — as is a version floor
 in `requirements.txt` that is too low to be safe.
 
@@ -101,7 +128,7 @@ in `requirements.txt` that is too low to be safe.
 
 ## Supply chain
 
-Photo Scout downloads two models on first run and nothing else.
+Photo Scout downloads three models on first run and nothing else.
 
 - **CLIP** is loaded from a pinned commit of `openai/clip-vit-large-patch14`
   rather than whatever the repository is currently serving. A model repository
@@ -109,12 +136,21 @@ Photo Scout downloads two models on first run and nothing else.
 - **The LAION-Aesthetic checkpoint** is verified against a SHA-256 before it is
   loaded, because a checkpoint is executed by the framework rather than merely
   read. A mismatch discards the file and stops the run.
-- **Dependency floors** are set to the lowest release with no known advisory,
-  and CI re-runs `pip-audit` weekly so an advisory published after the last
-  commit still surfaces. Every push also runs Bandit and the full test suite.
+- **The MUSIQ checkpoint** is verified the same way. It is a NumPy archive,
+  read with pickling refused, so it can only ever hold arrays. A mismatch
+  discards the file and the run continues without MUSIQ.
+- **Bundled decoders.** rawpy and pillow-heif ship their own copies of LibRaw,
+  libheif and libde265, and `pip-audit` only knows advisories filed against
+  the Python packages. Their floors are set by the bundled versions instead,
+  checked by hand against those libraries' CVEs. A floor that bundles a
+  library with a published CVE is worth reporting.
+- **Dependency floors** are set to the lowest release with no known advisory.
+  CI audits both the floors and what a fresh install resolves to, on every push
+  and weekly, so an advisory published after the last commit still surfaces.
+  Every push also runs Bandit and the full test suite.
 
-A tampered model that gets past either pin, or a floor that has gone stale
-against a published advisory, is worth reporting.
+A tampered model that gets past a pin, or a floor that has gone stale against a
+published advisory, is worth reporting.
 
 ---
 
@@ -123,12 +159,16 @@ against a published advisory, is worth reporting.
 Worth knowing when judging the impact of something you have found:
 
 - **The photo library is read-only.** No cache, sidecar or thumbnail is ever
-  written inside `--root`. Everything goes to `--out`.
+  written inside `--root`. Everything goes to `--out`, which may not overlap it, and
+  `--reset` removes only files Photo Scout makes.
 - **Credentials are never written to disk or logged.** The Ghost Admin API key
   and the heart admin token are read from `GHOST_ADMIN_KEY` and
   `HEARTS_ADMIN_TOKEN`, or from a flag, and only the length of a key is ever
-  printed. Prefer the environment variables: a flag lands in your shell history
-  and in the process list.
+  printed. Bucket keys for `--s3-upload` come only from the standard AWS
+  credential files or environment variables, never a flag, and only the first
+  few characters of the key ID are printed. Neither the Ghost key nor the heart token
+  is sent on if the site redirects to another address. Prefer the environment variables: a
+  flag lands in your shell history and in the process list.
 - **The heart database stores no personal data.** No IP addresses, no raw
   visitor tokens — only `sha256(per-install salt + token)`, so the database
   cannot be correlated with anything outside the service.

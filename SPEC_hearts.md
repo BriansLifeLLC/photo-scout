@@ -87,7 +87,7 @@ CREATE TABLE hearts (
     created_at INTEGER NOT NULL,   -- unix seconds
     PRIMARY KEY (photo_id, voter)
 );
-CREATE INDEX idx_hearts_photo ON hearts(photo_id);
+CREATE INDEX idx_hearts_voter ON hearts(voter);   -- "which are mine"
 
 -- Allowlist of photographs that may be hearted. Populated at publish time.
 -- Without this, anyone can POST arbitrary IDs and bloat the database.
@@ -97,12 +97,13 @@ CREATE TABLE photos (
     added_at  INTEGER NOT NULL
 );
 
--- Per-voter throttle, coarse. Rows older than the window are pruned.
+-- For the hourly limits, per voter and overall. Rows older than the window are pruned.
 CREATE TABLE actions (
     voter      TEXT    NOT NULL,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX idx_actions ON actions(voter, created_at);
+CREATE INDEX idx_actions_time ON actions(created_at);
 
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 -- meta rows: 'salt' (generated once on first run), 'schema_version'
@@ -168,9 +169,8 @@ Ranked, for the site owner's review. Includes `rel_path` so results are legible.
 { "top": [ { "photo_id": "a3f9…", "rel_path": "2011-06-28 - Wyoming…/DSC_0989.NEF", "count": 42 } ] }
 ```
 
-**Decision needed** (§10): whether this endpoint is public or authenticated.
-It exposes relative paths, which the public endpoints deliberately do not. It exposes relative paths, which the
-public endpoints deliberately do not.
+Admin only (§10): it exposes relative paths, which the public endpoints
+deliberately do not.
 
 ### 5.5 `POST /api/hearts/_photos` — admin, authenticated
 
@@ -189,9 +189,9 @@ its hearts — they stay, dormant, in case it returns.
 |---|---|
 | 200 | Success |
 | 400 | Malformed `photo_id`, or missing token on a write |
-| 401 | Failed basic auth on an admin endpoint |
+| 401 | Missing or wrong admin token on an admin endpoint |
 | 404 | `photo_id` not in the allowlist |
-| 429 | Rate limited |
+| 429 | Over an hourly limit, this voter's or everybody's |
 | 503 | Database unavailable |
 
 ### 5.7 Validation
@@ -229,7 +229,7 @@ Hearting is a set-membership operation, not a counter bump. Holding down the
 button does nothing after the first click. Counts therefore approximate *distinct
 browsers*, which is a far more meaningful signal than clicks.
 
-### 6.3 Rate limiting, two layers
+### 6.3 Rate limiting, three layers
 
 **nginx**, by IP, before the request reaches Python:
 
@@ -239,6 +239,12 @@ limit_req_zone $binary_remote_addr zone=hearts:10m rate=30r/m;
 
 **Application**, by voter token: at most 60 write actions per hour, enforced via
 the `actions` table. Catches a single token scripted across many IPs.
+
+**Application**, overall: at most 1,000 write actions per hour from every voter
+together (`HEARTS_TOTAL_WRITE_LIMIT`). A token is only something the browser made up,
+so a script can send a new one each time; this is the limit that holds regardless,
+and what keeps the database from growing without end. The cost is that while a
+script is using it up, real visitors get 429 too.
 
 ### 6.4 Residual risk, stated plainly
 
@@ -276,6 +282,7 @@ sidecar container is the natural shape.
       - ./hearts-data:/data       # hearts.sqlite3 lives here
     environment:
       - HEARTS_DB=/data/hearts.sqlite3
+      - HEARTS_ADMIN_TOKEN=${HEARTS_ADMIN_TOKEN}
     read_only: true               # the image itself is immutable
     tmpfs:
       - /tmp
@@ -300,8 +307,7 @@ location /api/hearts {
 }
 
 location /api/hearts/_photos {
-    auth_basic "photo-scout admin";
-    auth_basic_user_file /etc/nginx/.htpasswd;
+    client_max_body_size 1m;           # the allowlist
     proxy_pass http://127.0.0.1:8091;
 }
 ```
@@ -312,8 +318,9 @@ Everything else on the domain continues to reach Ghost untouched.
 
 A systemd unit with `DynamicUser=yes`, `ProtectSystem=strict`,
 `ReadWritePaths=/var/lib/hearts`, `PrivateTmp=yes`, `NoNewPrivileges=yes` gives
-comparable isolation. Dependencies are `python3-flask` and `python3-waitress`,
-both in the Ubuntu archive.
+comparable isolation. Install the dependencies from `hearts/requirements.txt`
+into a virtual environment rather than from the Ubuntu archive, whose
+`python3-flask` can trail the version floor.
 
 ---
 
@@ -346,8 +353,9 @@ on a daily timer. The file is small enough to keep months of copies.
 **Retention** — hearts are kept indefinitely. `actions` rows are pruned beyond
 the rate-limit window on each write; no separate job needed.
 
-**Schema changes** — `meta.schema_version`, migrated in place on startup, the
-same pattern already used in `photo_scout.py`'s `Cache._migrate()`.
+**Schema changes** — tables and indexes are created on startup if they are missing,
+which has covered every change so far. `meta.schema_version` records the version for
+the day one needs more than that.
 
 **Monitoring** — `GET /api/hearts` returning 200 is a sufficient health check.
 Docker `healthcheck` or a cron `curl` that emails on failure.
@@ -389,8 +397,8 @@ fragments, oversized strings, non-hex); unknown IDs rejected with 404; writes
 without a token rejected with 400; idempotency of double POST and double DELETE;
 counts recomputed correctly after a toggle sequence.
 
-**Abuse suite** — the per-voter hourly cap actually blocks; two tokens count as
-two hearts; the same token twice counts as one; raw tokens and IP addresses
+**Abuse suite** — the per-voter hourly cap actually blocks, and so does the overall
+one when every request has a new token; two tokens count as two hearts; the same token twice counts as one; raw tokens and IP addresses
 appear nowhere in the database file (grep the raw bytes).
 
 **Persistence suite** — hearts survive a service restart; hearts survive a

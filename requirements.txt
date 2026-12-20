@@ -7,15 +7,16 @@
 #
 #     pip install pip-audit && pip-audit
 #
-numpy>=1.24
-pillow>=12.3.0       # everything below this has open advisories; CVE-2026-59205 and friends
-rawpy>=0.19          # NEF/RAW decoding - ships prebuilt LibRaw, no separate install
+# pip-audit cannot see the C libraries a wheel bundles, so the rawpy and
+# pillow-heif floors are set by hand, from the LibRaw, libheif and libde265
+# releases that fixed their published CVEs.
+#
+numpy>=1.26          # rawpy 0.28 needs it
+pillow>=13.0.0       # everything below this has open advisories (42 against 12.3.0 alone)
+rawpy>=0.28.0        # RAW decoding. Bundles LibRaw 0.22.2; earlier releases bundle LibRaw with open CVEs
 transformers>=5.10.0 # CLIP ViT-L/14. 5.x is a major release: if you are on 4.x, expect an upgrade
-torch>=2.13.0        # see README: install the CUDA build first if you have an NVIDIA GPU
-
-# Optional but recommended - adds the NIMA technical-quality model.
-# If this fails to install, the script still runs (pass --no-nima).
-pyiqa>=0.1.10
+torch>=2.13.0        # see INSTALL.md: install the CUDA build first if you have an NVIDIA GPU
+pillow-heif>=1.8.1   # HEIC/HEIF. Bundles libheif 1.23.6 and libde265 1.1.3, past their 2026 CVEs
 
 # Video support needs ffmpeg + ffprobe on PATH. Not a pip package:
 #   Windows:  winget install Gyan.FFmpeg     (then reopen your terminal)

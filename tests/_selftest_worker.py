@@ -19,17 +19,18 @@ spell slugs separately.
 import html as html_mod
 import json
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
 
 # The suites live in tests/ but import the scripts from the repository root,
 # so ROOT - not this file's own folder - is what goes on sys.path.
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import _tools                                     # noqa: E402
+from _scratch import scratch                      # noqa: E402
+SCRATCH = scratch("worker")
 
 import photo_scout_ghost as pg                     # noqa: E402
 
@@ -40,9 +41,7 @@ def check(label, cond, extra=""):
     print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
-if not shutil.which("node"):
-    print("SKIP  node is not installed, so the Worker's logic cannot be run here")
-    sys.exit(0)
+_tools.need("node")
 
 # ---------------------------------------------------------------------------
 # A published page, with the awkward cases in it
@@ -73,7 +72,7 @@ for folder, count in SPEC:
             "preview_url": f"/content/images/p{n}.jpg",
         })
 
-PAGE = Path("/tmp/psw_page.html")
+PAGE = SCRATCH / "psw_page.html"
 # Wrapped in a whole document, as Ghost serves it: the tags go in the head, and
 # a bare gallery fragment has none.
 PAGE.write_text(
@@ -87,17 +86,17 @@ PAGE.write_text(
     "<meta name='twitter:card' content='summary'>"
     "<meta name='twitter:image' content='/content/images/theme-cover.jpg'>"
     "</head><body style='margin:0;background:#111'>"
-    + pg.build_gallery_html(items, {}, hearts_url="")
+    + pg.build_gallery_html(items, hearts_url="")
     + "</body></html>", encoding="utf-8")
 payload = json.loads(re.search(r'class="psc-data">(.*?)</script>',
                                PAGE.read_text(encoding="utf-8"), re.S).group(1))
 GROUPS, ENTRIES = payload["g"], payload["p"]
 
-RUNNER = Path("/tmp/psw_run.mjs")
+RUNNER = SCRATCH / "psw_run.mjs"
 RUNNER.write_text(f"""
 import {{ readFileSync }} from 'node:fs';
 import {{ previewTags, withPreview, folderSlugs }}
-  from '{(ROOT / "worker" / "preview.js").as_posix()}';
+  from '{(ROOT / "worker" / "preview.js").as_uri()}';
 const [query, base, page] = process.argv.slice(2);
 const html = readFileSync(page || '{PAGE.as_posix()}', 'utf8');
 if (query === '--slugs') {{
@@ -117,7 +116,7 @@ SITE = "https://example.com/photographs/"
 def run(query, page=None):
     out = subprocess.run([  # nosec B603 - fixed argv, no shell
         "node", str(RUNNER), query, SITE] + ([str(page)] if page else []),
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, encoding="utf-8", timeout=60)
     if out.returncode != 0:
         print(out.stderr[-600:])
         return {"tags": "", "changed": False, "head": ""}
@@ -179,7 +178,7 @@ wy = GROUPS.index("Wyoming and Tetons")
 best = max((p for p in ENTRIES if p["g"] == wy), key=lambda p: float(p["s"]))
 slugs = json.loads(subprocess.run(  # nosec B603 - fixed argv, no shell
     ["node", str(RUNNER), "--slugs", json.dumps(GROUPS)],
-    capture_output=True, text=True, timeout=60).stdout)
+    capture_output=True, encoding="utf-8", timeout=60).stdout)
 r = run("?folder=" + slugs[wy])
 check("the folder's highest-scoring photograph stands for it",
       (tag(r["tags"], "og:image") or "").endswith(best["pv"]),
@@ -201,6 +200,7 @@ for gi, name in enumerate(GROUPS):
 # The real guarantee: open the gallery, click each folder, and take the link
 # the page itself produces. If the two ever disagree, a link the gallery hands
 # out would preview as nothing.
+sync_playwright = _tools.browser(ok)
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     pgb = br.new_context(viewport={"width": 1400, "height": 950}).new_page()
@@ -238,7 +238,7 @@ print("\n=== a members-only gallery previews as nothing ===")
 # the page. The gallery and its photo list are simply not in what comes back.
 # A shared link to a restricted photograph must then not show that photograph
 # in somebody's chat: the Worker has nothing to read, and leaves the page alone.
-GATED = Path("/tmp/psw_gated.html")
+GATED = SCRATCH / "psw_gated.html"
 GATED.write_text(
     "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
     "<title>Photographs</title>"
