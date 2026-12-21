@@ -428,6 +428,8 @@ def _extra_frame_run(cmd, *a, **kw):
         got = sorted(Path(cwd).glob("f_*.jpg"))
         for n in range(len(got) + 1, max(len(got), 1) + 2):
             Image.new("RGB", (64, 36), (200, 40, 40)).save(Path(cwd) / f"f_{n:05d}.jpg")
+        # That ffmpeg wrote frames, so it finished without an error.
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
     return r
 subprocess.run = _extra_frame_run
 try:

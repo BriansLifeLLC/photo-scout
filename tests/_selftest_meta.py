@@ -462,7 +462,17 @@ with sync_playwright() as pw:
     # and it must still track a filter applied while open
     P.select_option("#sort", "name-asc"); P.wait_for_timeout(250)
     P.locator(".card:not(.hidden) img").first.click(); P.wait_for_timeout(250)
-    P.fill("#q", "Wyoming"); P.wait_for_timeout(350)
+    P.fill("#q", "Wyoming")
+    # A slow machine can take longer than a fixed pause to filter and move the
+    # lightbox, so wait for it, up to a few seconds.
+    try:
+        P.wait_for_function("""() => {
+            const n = document.querySelector('#lb-name').textContent;
+            return [...document.querySelectorAll('.card:not(.hidden)')]
+                .some(c => c.dataset.name === n);
+        }""", timeout=5000)
+    except Exception:
+        pass
     inlb = P.eval_on_selector("#lb-name", "e => e.textContent")
     check("filtering while open keeps the lightbox on a visible card",
           inlb in order("name"), inlb)
