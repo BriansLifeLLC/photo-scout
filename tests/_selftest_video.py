@@ -401,14 +401,41 @@ def run2():
 def middle(row):
     with Image.open(row["extracted_path"]) as im:
         return im.convert("RGB").getpixel((W - 5, H - 5))
-_, rows2 = run2()
-by = {r["source_video"]: r for r in rows2}
+log2, rows2 = run2()
+# The frame each clip's still was taken from. A clip can have more than one
+# frame, and only the best of each near-identical set gets a still.
+by = {r["source_video"]: r for r in sorted(rows2, key=lambda r: bool(r["extracted_path"]))}
+_seen = str([(Path(r["source_video"]).parent.name, r["timestamp_s"], bool(r["extracted_path"]))
+             for r in rows2]) + " " + " | ".join(l.strip() for l in log2.splitlines()
+                                                 if "extract" in l.lower())
 check("same-named clips each get their own still",
-      by[str(A)]["extracted_path"] != by[str(B2)]["extracted_path"])
+      by[str(A)]["extracted_path"] and by[str(B2)]["extracted_path"]
+      and by[str(A)]["extracted_path"] != by[str(B2)]["extracted_path"], _seen)
+if not (by[str(A)]["extracted_path"] and by[str(B2)]["extracted_path"]):
+    print("\nSOME CHECKS FAILED")
+    sys.exit(1)
 check("showing its own clip", middle(by[str(A)])[0] > 180 and middle(by[str(B2)])[2] > 180,
       f"{middle(by[str(A)])} {middle(by[str(B2)])}")
 check("a clip with % in its name gets a still",
       by[str(PCT)]["extracted_path"] and Path(by[str(PCT)]["extracted_path"]).exists())
+# Newer ffmpeg can emit one more frame as a short clip ends, numbered one
+# interval later, after the clip is over. Pretend to be that ffmpeg.
+_real_run = subprocess.run
+def _extra_frame_run(cmd, *a, **kw):
+    r = _real_run(cmd, *a, **kw)
+    cwd = kw.get("cwd")
+    if cwd and any(str(c).startswith("fps=") for c in cmd):
+        got = sorted(Path(cwd).glob("f_*.jpg"))
+        for n in range(len(got) + 1, max(len(got), 1) + 2):
+            Image.new("RGB", (64, 36), (200, 40, 40)).save(Path(cwd) / f"f_{n:05d}.jpg")
+    return r
+subprocess.run = _extra_frame_run
+try:
+    _ff = ps.sample_video_frames(A, SCRATCH / "extra_frame")
+finally:
+    subprocess.run = _real_run
+check("a frame ffmpeg numbers after the end of the clip is dropped",
+      _ff and all(t < 1.0 for t, _ in _ff), str([t for t, _ in _ff]))
 log2, _ = run2()
 check("nothing changed: nothing scored again", "0 to do" in log2)
 clip(A, "0xE0D020", seconds=7)

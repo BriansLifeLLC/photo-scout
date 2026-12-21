@@ -19,7 +19,10 @@ from pathlib import Path
 for _stream in (sys.stdout, sys.stderr):
     _stream.reconfigure(errors="backslashreplace")
 
-TEST_ROOT = Path(tempfile.gettempdir()) / "photo-scout-tests"
+# Resolved, because Photo Scout resolves every path it is given. GitHub's Windows
+# machines name the temp folder in the old short form (C:\Users\RUNNER~1\...),
+# which would otherwise never match the full paths the scripts record.
+TEST_ROOT = Path(tempfile.gettempdir()).resolve() / "photo-scout-tests"
 
 
 def _remove(path: Path) -> None:

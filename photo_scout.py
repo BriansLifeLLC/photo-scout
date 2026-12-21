@@ -1436,6 +1436,12 @@ def sample_video_frames(video: Path, work_dir: Path,
 
     duration = probe_duration(video)
 
+    # Some ffmpeg versions emit an extra frame as the clip ends, numbered as if
+    # it came one interval later - past the end of a short clip. That moment
+    # does not exist in the clip, so it can be neither dated nor extracted.
+    if duration and duration > 0 and len(frames) > 1:
+        frames = [f for f in frames if f[0] < duration] or frames[:1]
+
     # The fps filter only emits a frame once a full interval has elapsed, so two
     # gaps need closing by hand:
     #
