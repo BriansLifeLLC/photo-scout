@@ -405,8 +405,8 @@ log2, rows2 = run2()
 # The frame each clip's still was taken from. A clip can have more than one
 # frame, and only the best of each near-identical set gets a still.
 by = {r["source_video"]: r for r in sorted(rows2, key=lambda r: bool(r["extracted_path"]))}
-_seen = str([(Path(r["source_video"]).parent.name, r["timestamp_s"], bool(r["extracted_path"]))
-             for r in rows2]) + " " + " | ".join(l.strip() for l in log2.splitlines()
+_seen = str([(Path(r["source_video"]).parent.name, r["timestamp_s"], bool(r["extracted_path"]),
+              (r["error"] or "")[:160]) for r in rows2]) + " " + " | ".join(l.strip() for l in log2.splitlines()
                                                  if "extract" in l.lower())
 check("same-named clips each get their own still",
       by[str(A)]["extracted_path"] and by[str(B2)]["extracted_path"]
@@ -434,6 +434,19 @@ try:
     _ff = ps.sample_video_frames(A, SCRATCH / "extra_frame")
 finally:
     subprocess.run = _real_run
+def _no_frames_run(cmd, *a, **kw):
+    if any(str(c).startswith("fps=") for c in cmd):
+        if kw.get("check"):
+            raise subprocess.CalledProcessError(1, cmd, b"", b"Output file is empty")
+        return subprocess.CompletedProcess(cmd, 1, b"", b"Output file is empty")
+    return _real_run(cmd, *a, **kw)
+subprocess.run = _no_frames_run
+try:
+    _short = ps.sample_video_frames(A, SCRATCH / "no_frames")
+finally:
+    subprocess.run = _real_run
+check("a clip shorter than one interval still gets its midpoint when ffmpeg reports no frames",
+      [round(t, 2) for t, _ in _short] == [0.5], str(_short))
 check("a frame ffmpeg numbers after the end of the clip is dropped",
       _ff and all(t < 1.0 for t, _ in _ff), str([t for t, _ in _ff]))
 log2, _ = run2()

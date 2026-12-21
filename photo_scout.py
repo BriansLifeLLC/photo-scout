@@ -1426,15 +1426,20 @@ def sample_video_frames(video: Path, work_dir: Path,
         "-q:v", "3",
         "f_%05d.jpg",           # run from work_dir, so a % in its own path is not a pattern
     ]
-    subprocess.run(cmd, capture_output=True, timeout=3600, check=True, cwd=work_dir)
+    done = subprocess.run(cmd, capture_output=True, timeout=3600, cwd=work_dir)
+    duration = probe_duration(video)
+    # ffmpeg 8 treats a pass that wrote no frames as a failure. For a clip
+    # shorter than one interval that is expected - the midpoint is taken
+    # below - so only a failure on a longer clip, or with frames written, counts.
+    if done.returncode != 0 and (any(work_dir.glob("f_*.jpg"))
+                                 or not duration or duration >= every):
+        raise subprocess.CalledProcessError(done.returncode, cmd, done.stdout, done.stderr)
 
     frames = []
     for jpg in sorted(work_dir.glob("f_*.jpg")):
         idx = int(jpg.stem.split("_")[1])
         # fps=1/every emits output frame i at source time i*every (i is 1-based here)
         frames.append(((idx - 1) * every, jpg))
-
-    duration = probe_duration(video)
 
     # Some ffmpeg versions emit an extra frame as the clip ends, numbered as if
     # it came one interval later - past the end of a short clip. That moment
