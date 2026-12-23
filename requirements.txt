@@ -11,10 +11,13 @@
 # pillow-heif floors are set by hand, from the LibRaw, libheif and libde265
 # releases that fixed their published CVEs.
 #
+# One exception: CVE-2026-137940 affects every Pillow release so far. It is a
+# crash in ImageMath, which Photo Scout does not use.
+#
 numpy>=1.26          # rawpy 0.28 needs it
 pillow>=13.0.0       # everything below this has open advisories (42 against 12.3.0 alone)
 rawpy>=0.28.0        # RAW decoding. Bundles LibRaw 0.22.2; earlier releases bundle LibRaw with open CVEs
-transformers>=5.10.0 # CLIP ViT-L/14. 5.x is a major release: if you are on 4.x, expect an upgrade
+transformers>=5.25.0 # CLIP ViT-L/14. 5.x is a major release: if you are on 4.x, expect an upgrade
 torch>=2.13.0        # see INSTALL.md: install the CUDA build first if you have an NVIDIA GPU
 pillow-heif>=1.8.1   # HEIC/HEIF. Bundles libheif 1.23.6 and libde265 1.1.3, past their 2026 CVEs
 

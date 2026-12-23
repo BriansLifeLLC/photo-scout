@@ -138,7 +138,7 @@ Run them locally before opening a pull request:
 pip install ruff bandit pip-audit
 ruff check --select E9,F63,F7,F82 .
 bandit -r . -x ./tests --skip B101,B404,B603,B607
-pip-audit --strict -r requirements.txt
+pip-audit --strict --ignore-vuln CVE-2026-137940 -r requirements.txt
 ```
 
 Where a Bandit finding is a false positive, the line carries `# nosec BXXX` with

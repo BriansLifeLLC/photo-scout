@@ -406,11 +406,13 @@ change, so check [Ghost's pricing page](https://ghost.org/pricing/) first. See
 files it did not create, so the packages that read them need to be current. Each
 minimum is the lowest release with no known advisory against it.
 
-- **Pillow 13:** every earlier release has open advisories.
+- **Pillow 13:** every earlier release has more open advisories. One,
+  CVE-2026-137940, has no fix yet. It is in ImageMath, which Photo Scout does not
+  use, but `pip-audit` will list it.
 - **rawpy 0.28 and pillow-heif 1.8.1:** each includes its own copy of a C decoder
   (LibRaw, and libheif with libde265), and earlier releases include copies with
   published CVEs. `pip-audit` can't see those, so these two are checked by hand.
-- **transformers 5.10:** the first release clear of open advisories.
+- **transformers 5.25:** the first release clear of open advisories.
 
 To check your own environment:
 

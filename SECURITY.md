@@ -145,6 +145,7 @@ Photo Scout downloads three models on first run and nothing else.
   checked by hand against those libraries' CVEs. A floor that bundles a
   library with a published CVE is worth reporting.
 - **Dependency floors** are set to the lowest release with no known advisory.
+  Any exception is named in `requirements.txt` with the reason.
   CI audits both the floors and what a fresh install resolves to, on every push
   and weekly, so an advisory published after the last commit still surfaces.
   Every push also runs Bandit and the full test suite.

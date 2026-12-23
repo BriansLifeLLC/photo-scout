@@ -57,11 +57,17 @@ jobs:
         # sitting on - resolving alone never looks at those. --strict so an
         # advisory fails the run rather than printing a note nobody reads. If
         # the second pass goes red, that file needs a new floor.
+        #
+        # CVE-2026-137940: a crash in Pillow's ImageMath, which nothing here
+        # uses. No release fixes it yet. When one does, raise the Pillow floor
+        # and remove this.
+        env:
+          IGNORE: "--ignore-vuln CVE-2026-137940"
         run: |
           for f in requirements.txt requirements-s3.txt hearts/requirements.txt; do
-            pip-audit --strict -r "$f"
+            pip-audit --strict $IGNORE -r "$f"
             sed -nE 's/^([A-Za-z0-9_.-]+)>=([^ ,#]+).*/\1==\2/p' "$f" > floors.txt
-            pip-audit --strict --no-deps --disable-pip -r floors.txt
+            pip-audit --strict $IGNORE --no-deps --disable-pip -r floors.txt
           done
 
   dependency-review:
