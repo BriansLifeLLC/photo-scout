@@ -6,15 +6,12 @@ mtime, content hash) plus the full directory tree, runs the complete pipeline,
 and asserts the fingerprint is bit-identical afterwards. Also checks that output
 defaults outside the library and that pointing it inside is refused.
 """
-import hashlib, io, contextlib, shutil, subprocess, sys
+import hashlib, io, contextlib, shutil, subprocess
 from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("readonly")
@@ -59,22 +56,10 @@ def fingerprint(base: Path) -> dict:
 before = fingerprint(LIB)
 print(f"library fingerprint: {len(before)} entries")
 
-class FakeScorer:
-    def __init__(self, *a, **k): pass
-    def score(self, img, detail=None):
-        # high enough that surviving video frames clear VIDEO_EXTRACT_MIN_SCORE,
-        # so the extraction path writes into the work dir during this run
-        self.n = getattr(self, "n", 0) + 1
-        return {"laion_raw": 6.9 - (self.n % 7) * 0.05, "musiq_raw": 6.0,
-                "subject_score": 99.0,
-                "subject_label": ps.PRIMARY_PROMPTS[0][1], "subject_tier": "primary"}
-ps.Scorer = FakeScorer
+# High enough that the best video frames clear VIDEO_EXTRACT_MIN_SCORE, so this run
+# writes stills into the work folder too.
+ps.Scorer = scorer(lambda n: 6.9 - (n % 7) * 0.05, 6.0, subject=99.0)
 
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 OUT = WORK / "_photo_scout"
 
@@ -152,7 +137,7 @@ check("card text left by an older version is replaced by the next run",
 _bands, _cal = ps.SHIPPED["VERDICT_BANDS"], OUT / "calibration.json"
 _cal.rename(OUT / "calibration.saved")
 try:
-    ps.SHIPPED["VERDICT_BANDS"] = [(0.0, "TOP PICK"), (-1.0, "STRONG"), (-2.0, "MAYBE"), (-3.0, "PASS")]
+    ps.SHIPPED["VERDICT_BANDS"] = [(0.0, "TOP PICK"), (-1.0, "STRONG"), (-2.0, "MAYBE"), (-3.0, "LOW")]
     report_only()
     check("uncalibrated, VERDICT_BANDS in the script apply on the next run too",
           set(grades()[0]) == {"TOP PICK"}, grades()[0])
@@ -228,5 +213,4 @@ check("default is beside the script, not in the library",
       ps.DEFAULT_OUT_DIR.parent == Path(ps.__file__).resolve().parent,
       str(ps.DEFAULT_OUT_DIR))
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

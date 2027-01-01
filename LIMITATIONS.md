@@ -14,7 +14,7 @@ is named. Bugs belong in the issue tracker.
 is the good one. The models measure *components* of that judgment and the script
 combines them; the result is a triage aid for cutting thousands of photographs down to a few
 hundred worth your attention. Use your own eye from there, and don't delete anything
-on the strength of a `PASS`.
+on the strength of a `LOW` rating.
 
 **LAION-Aesthetic reflects the average taste of its raters**, which skews toward
 saturated, high-contrast, conventionally pretty images. It reliably under-rates
@@ -25,17 +25,16 @@ strongest work in the folder. This is the single biggest caveat in the project.
 members), so it rewards what that community rewarded. Blending it with LAION
 keeps either crowd from deciding alone, but neither is your taste.
 
-**Motion blur is caught only in part.** The sharpness check looks for the
-sharpest detail anywhere in the frame, and blur along one direction leaves the
-detail across it intact, so a shake that moved in one line can read as sharp.
-The motion measure catches much of that, but only on frames that are not clearly
-sharp, and it cannot tell intended motion (a pan, light trails) from an accident
-unless the camera settings point to a tripod. Image stabilization beats the
-1 / focal length rule, so the settings only move the bar; they never flag a
-photo alone. A subject that moved against a sharp background is not detected,
-and neither is focus that landed beside the face. Frames with almost no edges,
-such as fog, an empty sky or a nearly black night scene, are not judged. A
-photograph that is flagged is penalized, not removed.
+**Blur is caught only in part.** On 281 hand-labeled photographs the check
+noted 51 of 62 blurry ones, and wrongly noted 15 of 219 good ones. Camera shake
+is the hardest, with 14 of 19 noted. The check works on a 1600px copy, so blur
+that shows only at full size passes. It cannot tell intended motion (a pan, a
+zoom burst) from an accident. An exposure of a second or more is taken as
+intended and costs no points, so a long exposure that missed focus keeps its
+score, with the note. A subject that moved against a sharp background is not
+detected, and neither is focus that landed beside the face. Frames with almost
+no edges, such as fog, an empty sky or a nearly black night scene, are not
+judged. A photograph that is flagged is penalized, not removed.
 
 **Subject score saturates.** On a focused library CLIP recognizes almost
 everything as on-subject, so that axis pins near 100 and adds roughly the same
@@ -65,12 +64,22 @@ critique, run a local vision-language model over the shortlist as a second pass.
 
 ---
 
+**An output folder holds one library.** A second one needs its own `--out`. There is no way to
+combine two in one report, except to put them under one folder and use that as `--root`.
+
+**Moving the library means scoring it again.** Results are kept by each photograph's full path, so
+a new location needs `--root` and `--reset`. Photographs hidden with the hide box are also
+remembered by path, and have to be hidden again. Hide them before publishing.
+
 ## Near-duplicates
 
-**Grouping is transitive.** In a long burst where frame 1 resembles frame 2 and
-frame 2 resembles frame 3, all three group together even if 1 and 3 differ
-noticeably. That is usually right for bracketed sets. If it over-merges, lower
-`PHASH_HAMMING_THRESHOLD` from 5 toward 2.
+**A long, slow change is split into several groups.** Every photograph in a group has to
+match the group's best frame, so a sunset shot over an hour shows a few frames rather than
+one. If too many alike are shown, raise `PHASH_HAMMING_THRESHOLD` from 5; if different
+photographs are grouped, lower it toward 2.
+
+**A copy filed in another folder is recognized by its capture time.** One whose date was
+stripped or changed on export, and that was also edited, shows up beside the original.
 
 Duplicates are flagged, never deleted — there is a checkbox in the report to
 reveal them.
@@ -169,8 +178,9 @@ can be reached, so a hidden folder can never reach the gallery that way.
 **Tags live in the browser**, in `localStorage`. They are per browser and per
 device: tags added on a laptop do not appear on a phone, and clearing site data
 loses anything not exported. Press **Save tags** to download a copy as
-`tags.json`. **Load tags** brings it back. Put it in the output directory only if you want
-the tags in the CSV files. Git ignores that file,
+`tags.json`. **Load tags** brings it back. Put it in the output directory if you want
+the tags in the CSV files, and always after hiding photographs: until then they are
+hidden only in that browser. Git ignores that file,
 because it lists each photograph's full path, so back it up by copying it elsewhere.
 
 This is deliberate — tags are one person's private annotations, and a database
@@ -273,7 +283,25 @@ loading until the next day unless the account is on the paid plan.
 that leaves the shortlist, is hidden or is edited leaves its old file behind, and the
 run says how many there are. `--s3-delete` removes them, one gallery at a time. It
 never touches another gallery's folder, so the folder of a gallery deleted from
-Ghost is yours to remove in the bucket.
+Ghost is yours to remove in the bucket. `--list-galleries` finds them.
+
+**A gallery's bucket folder can have a different name from its page.** This happens after a
+rename, or when a new gallery takes a renamed one's old address. The gallery itself is
+unaffected. Someone who opens a single image's address directly may be told it is for members,
+even if the gallery is public.
+
+**Duplicating a gallery page with Ghost's own Duplicate option doesn't copy its images.** Both
+pages show the same ones, so a public duplicate of a members-only gallery makes its photographs
+public. To make a second gallery, publish it with Photo Scout under a new `--slug`, which gives
+it its own images.
+
+**Two separate Ghost websites should not share a bucket folder.** `--s3-delete` checks only the
+website it is publishing to, so it could remove images the other one uses. Give each its own,
+such as `my-bucket/example-com` and `my-bucket/example-org`.
+
+**A gallery is recognized by what Ghost and this computer know of it.** One with its images in
+Ghost, last published from another computer, cannot be matched to its
+old address after a rename. Publish it with its new slug.
 
 **`--s3-delete delete` and `force` can't be undone.** They erase every version of a
 file at once. `soft` can be undone only where the bucket keeps versions, and only
@@ -287,7 +315,17 @@ reload, unless Cloudflare still has a copy cached.
 **The published page is a draft by default.** Pass `--status published`, or publish
 it from Ghost admin.
 
-**Near-duplicates are not published.** The Ghost page carries the shortlist with
+**`--show-hidden` shows hidden photographs to anyone who can open the page.** Their images also
+stay on the server until cleared, and those stored in Ghost open by direct link whatever the
+page's access. Without the flag they are never published. README section 12 has the steps.
+
+**`--all-photos` can put thousands of photographs on one page.** Images load as the page
+scrolls, but the list of photographs loads at once, and the flat view builds a card for each,
+which takes a few seconds on a slow phone. The folder view stays quick. With `--s3-upload`, each
+image shown is a Worker request (see above). Taking the photographs off again usually leaves more
+than half the gallery's files unused, which `--s3-delete soft` refuses to remove.
+
+**Near-duplicates are not published**, with `--all-photos` or without. The Ghost page has
 duplicate groups already collapsed, unlike the local report where you can reveal
 them.
 

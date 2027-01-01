@@ -18,27 +18,16 @@ duplicates, the Photos/video-frames filter, the folder picker, the lightbox's
 checked here too rather than assumed.
 """
 import shutil
-import sys
-from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("local_folders")
 
 import photo_scout as ps                     # noqa: E402
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 # ---------------------------------------------------------------------------
@@ -80,18 +69,10 @@ for folder, count in SPEC:
         im.save(d / f"DSC_{n:04d}.JPG", "JPEG", quality=90, exif=ex)
 
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        aes = float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1))
-        return {"laion_raw": aes,
-                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
+ps.Scorer = scorer(lambda n: 5.0 + np.sin(n * 1.7) * .6,
+                   lambda n: 4.9 + np.cos(n * 1.1) * .5)
 
 
-ps.Scorer = FakeScorer
 ps.DEFAULT_OUT_DIR = OUT
 ps.main(["--root", str(LIB)])
 REPORT = OUT / "report.html"
@@ -116,7 +97,7 @@ check("a photograph at the library root is Unfiled",
       ps.folder_group("") == ps.UNFILED_GROUP)
 
 print("\n=== in a browser ===")
-sync_playwright = _tools.browser(ok)
+sync_playwright = _tools.browser()
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     errors = []
@@ -322,6 +303,26 @@ with sync_playwright() as pw:
           bg("#views button.on") != bg("button[data-f].on"),
           f"{bg('#views button.on')} vs {bg('button[data-f].on')}")
 
+    print("\n--- the folder name on a card")
+    P3.fill("#q", "Arches"); P3.wait_for_timeout(300)
+    P3.select_option("#kind", "photo")
+    P3.locator(".card:not(.hidden) .folder", has_text="Publish").first.click()
+    P3.wait_for_timeout(300)
+    shown3 = P3.eval_on_selector_all(".card:not(.hidden)", "e => e.length")
+    check("it opens the whole folder, not only its subfolder",
+          P3.inner_text("#crumb h2") == "Arches National Park" and shown3 == ARCHES, str(shown3))
+    check("and clears the search and the photo filter",
+          P3.input_value("#q") == "" and P3.input_value("#kind") == "all"
+          and P3.evaluate("query") == "")
+    P3.click('button[data-f="TOP PICK"]')
+    P3.evaluate("tagsFor(F_KEY[0]).push('Lake'); reblobAll(); selectTag('Lake')")
+    P3.evaluate("openWholeFolder(openGroup)"); P3.wait_for_timeout(200)
+    check("and any tag picked in the search box", P3.evaluate("selected.length") == 0
+          and P3.locator("#chips .tag").count() == 0)
+    check("and the rating", P3.evaluate("ratings.length") == 0 and
+          P3.eval_on_selector_all("button[data-f].on", "e => e.map(b => b.dataset.f)") == ["all"])
+    check("the way back is the folder index", P3.is_visible("#back"))
+
     print("\n--- a phone in portrait")
     ph = br.new_context(viewport={"width": 390, "height": 844},
                         has_touch=True, is_mobile=True).new_page()
@@ -342,5 +343,4 @@ with sync_playwright() as pw:
     check("no page errors anywhere", not errors, "; ".join(errors[:3]))
     br.close()
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

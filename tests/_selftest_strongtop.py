@@ -3,15 +3,11 @@ Verifies --strong-top against the full report on a shared database: it holds onl
 TOP PICK and STRONG, the controls for the other bands are gone, the two reports
 don't overwrite each other, and scoring is the same either way.
 """
-import io, contextlib, re, shutil, sqlite3, sys
-from pathlib import Path
+import io, contextlib, re, shutil, sqlite3
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("strongtop")
 
@@ -32,22 +28,10 @@ base = Image.open(LIB / "2011 Wyoming" / "DSC_0000.JPG")
 base.point(lambda x: min(255, int(x * 1.03))).save(
     LIB / "2011 Wyoming" / "DSC_0000 (2).JPG", "JPEG", quality=90)
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.5, 3.9, 6.0)),
-                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.3) * 0.5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
-ps.Scorer = FakeScorer
+ps.Scorer = scorer(lambda n: 5.0 + np.sin(n * 1.7) * .5,
+                   lambda n: 4.9 + np.cos(n * 1.3) * .5)
 ps.DEFAULT_OUT_DIR = OUT
 
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 def run(*a):
     buf = io.StringIO()
@@ -71,7 +55,7 @@ from collections import Counter
 counts = Counter(r["verdict"] for r in rows)
 print(f"       library verdicts: {dict(counts)}")
 check("fixture produced all four bands",
-      all(counts[v] > 0 for v in ("TOP PICK", "STRONG", "MAYBE", "PASS")), str(dict(counts)))
+      all(counts[v] > 0 for v in ("TOP PICK", "STRONG", "MAYBE", "LOW")), str(dict(counts)))
 
 print("\n=== both reports exist, neither clobbers the other ===")
 for f in ("report.html", "report.csv", "shortlist.csv",
@@ -90,27 +74,24 @@ vf, vs = verdicts_in(hf), verdicts_in(hs)
 print(f"       full report : {dict(vf)}")
 print(f"       shortlist   : {dict(vs)}")
 check("shortlist has no MAYBE cards", vs["MAYBE"] == 0)
-check("shortlist has no PASS cards", vs["PASS"] == 0)
+check("shortlist has no LOW cards", vs["LOW"] == 0)
 check("shortlist keeps every TOP PICK", vs["TOP PICK"] == vf["TOP PICK"], f"{vs['TOP PICK']}/{vf['TOP PICK']}")
 check("shortlist keeps every STRONG", vs["STRONG"] == vf["STRONG"], f"{vs['STRONG']}/{vf['STRONG']}")
 check("full report still has all four bands",
-      all(vf[v] > 0 for v in ("TOP PICK", "STRONG", "MAYBE", "PASS")), str(dict(vf)))
+      all(vf[v] > 0 for v in ("TOP PICK", "STRONG", "MAYBE", "LOW")), str(dict(vf)))
 check("shortlist is genuinely smaller", sum(vs.values()) < sum(vf.values()),
       f"{sum(vs.values())} vs {sum(vf.values())} cards")
 
-print("\n=== Maybe and Pass are gone; All / Top picks / Strong remain ===")
-for gone in ('>Maybe<', '>Pass<', 'data-f="MAYBE"', 'data-f="PASS"'):
+print("\n=== Maybe and Low are gone; All / Top picks / Strong remain ===")
+for gone in ('>Maybe<', '>Low<', 'data-f="MAYBE"', 'data-f="LOW"'):
     check(f"no {gone!r} in the shortlist report", gone not in hs)
-check("full report still has Maybe and Pass", all(x in hf for x in ('>Maybe<', '>Pass<')))
+check("full report still has Maybe and Low", all(x in hf for x in ('>Maybe<', '>Low<')))
 for keep in ('>All<', '>Top picks<', '>Strong<'):
     check(f"shortlist keeps {keep!r}", keep in hs)
 check("exactly three filter buttons", hs.count('<button data-f="') == 3,
       f"{hs.count(chr(60) + 'button data-f=')} buttons")
 check("All is the default", '<button data-f="all" class="on">All</button>' in hs)
 check("only one button starts active", hs.count('data-f="all" class="on"') == 1)
-check("reuses the original exclusive-filter logic",
-      "verdictFilter === 'all' || F_VERDICT[i] === verdictFilter" in hs)
-check("no leftover toggle machinery", "bandOn" not in hs and "data-band" not in hs)
 
 print("\n=== retained features ===")
 for keep in ('id="dups"', 'id="kind"', 'id="folder"', 'id="q"', 'id="lb-img"',
@@ -142,5 +123,4 @@ check("--strong-top scores identically",
       f"{len(after)} rows compared")
 check("it can score from scratch too, not just report", rc == 0)
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

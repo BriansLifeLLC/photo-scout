@@ -18,28 +18,17 @@ read the real presets, and on the hurried one for what a change does mid-play.
 """
 import re
 import shutil
-import sys
-from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("slideshow")
 
 import photo_scout as ps                       # noqa: E402
 import photo_scout_ghost as pg                 # noqa: E402
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 STEP_MS, IDLE_MS = 700, 500          # what the fixtures run at
@@ -116,17 +105,10 @@ for folder, count in SPEC:
         im.save(d / f"DSC_{n:04d}.JPG", "JPEG", quality=90, exif=ex)
 
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n) * .6, 3.9, 6.1)),
-                "musiq_raw": float(np.clip(4.9 + np.cos(self.n) * .5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
+ps.Scorer = scorer(lambda n: 5.0 + np.sin(n) * .6,
+                   lambda n: 4.9 + np.cos(n) * .5)
 
 
-ps.Scorer = FakeScorer
 ps.DEFAULT_OUT_DIR = OUT / "report_out"
 ps.main(["--root", str(LIB)])
 REPORT = OUT / "report_out" / "report.html"
@@ -309,7 +291,7 @@ def run_touch(page, name, tile, shot, lb, play, idle):
           not page.eval_on_selector(lb, "e => e.classList.contains('open')"))
 
 
-sync_playwright = _tools.browser(ok)
+sync_playwright = _tools.browser()
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     errors = []
@@ -407,5 +389,4 @@ with sync_playwright() as pw:
     check("no page errors anywhere", not errors, "; ".join(errors[:3]))
     br.close()
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

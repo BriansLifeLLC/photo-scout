@@ -20,25 +20,14 @@ import html as html_mod
 import json
 import re
 import subprocess
-import sys
-from pathlib import Path
 
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import ROOT, check, finish           # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("worker")
 
 import photo_scout_ghost as pg                     # noqa: E402
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 _tools.need("node")
@@ -200,7 +189,7 @@ for gi, name in enumerate(GROUPS):
 # The real guarantee: open the gallery, click each folder, and take the link
 # the page itself produces. If the two ever disagree, a link the gallery hands
 # out would preview as nothing.
-sync_playwright = _tools.browser(ok)
+sync_playwright = _tools.browser()
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     pgb = br.new_context(viewport={"width": 1400, "height": 950}).new_page()
@@ -275,5 +264,4 @@ for f in ("preview.js", "preview-worker.js"):
           not re.search(r"https?://(?!example\.com)[a-z0-9.-]+\.[a-z]{2,}", src),
           str(re.findall(r"https?://[a-z0-9.-]+", src)))
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

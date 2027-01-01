@@ -32,17 +32,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("s3")
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 _tools.need("boto3")
@@ -55,6 +48,8 @@ import photo_scout_s3 as s3       # noqa: E402
 # Nobody at the keyboard unless a test says so (see Answer), even when the suite
 # is run from a terminal: otherwise a deletion prompt waits there for a reply.
 pg.interactive = lambda: False
+# Asking before publishing has its own suite, galleries.
+pg.ASK_TO_PUBLISH = False
 
 WORK = SCRATCH
 KEY_ID, SECRET = "PSCTESTKEY0001", "psc-test-secret-value-0123456789"
@@ -293,7 +288,7 @@ ENDPOINT = f"http://127.0.0.1:{s3srv.server_address[1]}"
 # ---------------------------------------------------------------------------
 # A pretend Ghost, which also answers for the image Worker's check path
 # ---------------------------------------------------------------------------
-GH = {"pages": {}, "image_uploads": 0, "worker": "ok", "fail_update": False, "updates": 0}
+GH = {"pages": {}, "posts": {}, "no_listing": False, "image_uploads": 0, "worker": "ok", "fail_update": False, "updates": 0}
 
 
 class MockGhost(BaseHTTPRequestHandler):
@@ -335,6 +330,15 @@ class MockGhost(BaseHTTPRequestHandler):
             if slug in GH["pages"]:
                 return self._json(200, {"pages": [GH["pages"][slug]]})
             return self._json(404, {"errors": [{"type": "NotFoundError"}]})
+        if re.match(r"/ghost/api/admin/(pages|posts)/\?limit=", self.path):
+            if GH["no_listing"]:
+                return self._json(500, {"errors": [{"message": "Internal server error"}]})
+            kind = self.path.split("/")[4]
+            return self._json(200, {kind: list(GH[kind].values()), "meta": {}})
+        mm = re.match(r"/ghost/api/admin/pages/([^/?]+)/", self.path)
+        page = next((p for p in GH["pages"].values() if mm and p["id"] == mm.group(1)), None)
+        if page:
+            return self._json(200, {"pages": [page]})
         self._json(404, {"error": "no route"})
 
     def do_POST(self):
@@ -377,17 +381,10 @@ for folder in ("2011-06-28 - Wyoming", "2010 Arches", "2019 Escalante"):
              .resize((900, 600), Image.BICUBIC).save(d / f"DSC_{i:04d}.JPG", "JPEG", quality=90)
 
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.55, 3.9, 6.1)),
-                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.2) * 0.5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
+ps.Scorer = scorer(lambda n: 5.0 + np.sin(n * 1.7) * .55,
+                   lambda n: 4.9 + np.cos(n * 1.2) * .5)
 
 
-ps.Scorer = FakeScorer
 ps.DEFAULT_OUT_DIR = OUT
 with contextlib.redirect_stdout(io.StringIO()):
     ps.main(["--root", str(LIB), "--out", str(OUT)])
@@ -696,8 +693,8 @@ EDITED = {k for k in S3["objects"] if k.startswith(GALLERY) and k not in in_use}
 check("the edited photograph's old thumbnail is the one file the gallery no longer uses",
       len(EDITED) == 1 and next(iter(EDITED)).endswith("-t.jpg"), EDITED)
 check("and the run says so, with how to remove it",
-      rc == 0 and "NOTE: 1 file(s)" in log and "not used by this gallery" in log
-      and "--s3-delete soft or --s3-delete delete" in log, log[-300:])
+      rc == 0 and "- 1 unused file (" in log and "--s3-delete to list them" in " ".join(log.split())
+      and "--s3-delete soft to remove them" in " ".join(log.split()), log[-300:])
 
 ORPHAN = GALLERY + "psc-00000000000000aa-0000beef-t.jpg"
 STRAY = GALLERY + "notes.txt"
@@ -723,7 +720,7 @@ S3["lifecycle"] = KEEP_LAST
 before = len(deletes())
 rc, log = publish()
 check("no flag: the note counts everything --s3-delete would remove",
-      rc == 0 and "NOTE: 5 file(s)" in log, log[-400:])
+      rc == 0 and "- 5 unused files (" in log, log[-400:])
 check("and nothing deleted", len(deletes()) == before and GONE <= set(S3["objects"]))
 
 for argv, label in ((["--s3-delete"], "bare --s3-delete"), (["--s3-delete", "list"], "--s3-delete list")):
@@ -881,7 +878,7 @@ with Answer("n") as a:
 check("-y is the same as --yes", not a.asked and not (GONE - EDITED) & set(S3["objects"]))
 litter()
 rc, log = publish("--yes")
-check("--yes on its own deletes nothing", ORPHAN in S3["objects"] and "NOTE:" in log)
+check("--yes on its own deletes nothing", ORPHAN in S3["objects"] and "unused files (" in log)
 rc, log = publish("--s3-delete", "delete", "--yes")
 
 print("\n--- more than half a gallery")
@@ -977,6 +974,36 @@ GH["fail_update"] = False
 check("the page update fails: nothing is deleted",
       failed and {ORPHAN, STRAY} <= set(S3["objects"]))
 
+print("\n=== --list-galleries, through the S3 API ===")
+S3["page_size"] = 7                       # so the listing comes back in pages
+in_folder = [k for k in S3["objects"] if k.startswith(GALLERY)]
+for provider, shown in (("aws", "Amazon S3"), ("b2", "Backblaze B2"), ("s3", "S3-compatible")):
+    for strict in (False, True):
+        S3["strict"], n = strict, len(S3["requests"])
+        rc, log = run("--key", ADMIN_KEY, "--list-galleries", "--s3-upload", "my-gallery/photo-scout",
+                      "--s3-endpoint", ENDPOINT, "--s3-provider", provider)
+        line = next((ln.split() for ln in log.splitlines() if "]   gallery " in ln), [])
+        check(f"{shown}{', strict' if strict else ''}: every file is counted, with its page",
+              rc == 0 and shown in log and line[2:3] == ["/gallery/"] and str(len(in_folder)) in line, log[-600:])
+        check("only listing", {r["method"] for r in S3["requests"][n:]} == {"GET"}
+              and all("list-type" in r["query"] for r in S3["requests"][n:]))
+S3["strict"], S3["page_size"] = False, 1000
+rc, log = run("--list-galleries", "--s3-upload", "my-gallery/photo-scout", "--s3-endpoint", ENDPOINT,
+              "--s3-profile", "gallery")
+check("a named profile works, and no Ghost key is needed", rc == 0 and "PSCP..." in log
+      and "pages are not checked" in log)
+GH["pages"]["renamed"] = dict(GH["pages"].pop("gallery"), slug="renamed")
+rc, log = publish("--yes")
+check("a rename is recognized through Ghost's own API", rc == 1 and "/renamed/" in log and "RENAMED GALLERY" in log, log[-300:])
+GH["pages"]["gallery"] = dict(GH["pages"].pop("renamed"), slug="gallery")
+GH["no_listing"] = True
+litter()
+rc, log = publish("--s3-delete", "soft", "--yes")
+check("if the site's pages can't be read, nothing is deleted", rc == 1 and ORPHAN in S3["objects"]
+      and "nothing was deleted" in log, log[-300:])
+GH["no_listing"] = False
+rc, log = publish("--s3-delete", "delete", "--yes")
+
 print("\n--- --s3-check erases its test file outright")
 GH["worker"] = "ok"
 rc, log = s3check()
@@ -987,5 +1014,4 @@ check("no test file, and no hidden copy of one, is left behind",
       [k for k in set(S3["objects"]) | set(S3["history"]) if "_check" in k])
 
 shutil.rmtree(WORK, ignore_errors=True)
-print("\nALL CHECKS PASSED" if ok else "\nSOME CHECKS FAILED")
-sys.exit(0 if ok else 1)
+finish()

@@ -11,25 +11,15 @@ which crashed on a real machine with:
 This builds a real (randomly initialized) CLIPModel from config - no download - and
 runs the genuine transformers code path through clip_features().
 """
-import sys
-from pathlib import Path
 import _tools
 _tools.need("torch", "transformers")
 import torch
 import transformers
 from transformers import CLIPModel, CLIPConfig
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish                 # noqa: E402
 import photo_scout as ps
 
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 print(f"transformers {transformers.__version__}, torch {torch.__version__}\n")
 
@@ -112,5 +102,4 @@ try:
 except TypeError as e:
     check("unrecognised output type rejected", True, str(e)[:70] + "...")
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

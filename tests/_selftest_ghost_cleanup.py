@@ -7,22 +7,14 @@ A mock Ghost serves the Admin API's posts and pages and the images in a fake
 content folder; a stand-in docker command tells the script where that folder
 is. The script itself runs for real, under sh.
 """
-import contextlib, io, json, os, re, shutil, subprocess, sys, threading
+import contextlib, io, json, os, re, shutil, subprocess, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish                 # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("ghost_cleanup")
 import photo_scout_ghost as pg                  # noqa: E402
 import photo_scout_ghost_cleanup as gc          # noqa: E402
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 BASE = SCRATCH / "gc_test"
@@ -375,7 +367,6 @@ if HAVE_SH:
           or listed[0].startswith("images/2026/09/"))
     month.unlink()
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
 srv.shutdown()
 shutil.rmtree(BASE, ignore_errors=True)
-sys.exit(0 if ok else 1)
+finish()

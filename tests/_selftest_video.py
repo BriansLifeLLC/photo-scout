@@ -12,10 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("video")
@@ -95,20 +92,10 @@ print(f"built 2 clips + 3 stills; multi-clip duration "
       f"{ps.probe_duration(MULTI):.2f}s (expect {SEG*len(SEGMENTS):.2f})")
 
 # --- stub the models ---------------------------------------------------------
-class FakeScorer:
-    def __init__(self, *a, **kw): self.rng = np.random.default_rng(5)
-    def score(self, img, detail=None):
-        return {"laion_raw": 7.2, "musiq_raw": 5.9, "subject_score": 90.0,
-                "subject_label": ps.PRIMARY_PROMPTS[0][1], "subject_tier": "primary"}
-ps.Scorer = FakeScorer
+ps.Scorer = scorer(7.2, 5.9, subject=90.0)
 ps.VIDEO_EXTRACT_MIN_SCORE = 0.0      # extract every survivor
 ps.VIDEO_EXTRACT_MAX_PER_VIDEO = 3    # ...but exercise the per-clip cap
 
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 out = OUTDIR
 
@@ -462,5 +449,4 @@ check("with only its new frames left", len(mine) > 1 and len({r["size"] for r in
 check("and a still of the new version", all(middle(r)[1] > 150 for r in mine if r["extracted_path"])
       and any(r["extracted_path"] for r in mine))
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

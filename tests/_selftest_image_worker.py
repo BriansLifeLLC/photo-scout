@@ -17,19 +17,11 @@ nothing configured - each saying no more than it has to.
 import json
 import subprocess
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import ROOT, check, finish           # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("image_worker")
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 _tools.need("node")
@@ -610,7 +602,7 @@ check("the setup-check file is served without a pass",
 # End to end: a gallery this project builds, in a browser, through the Worker
 # ---------------------------------------------------------------------------
 print("\n=== in a browser, through the Worker ===")
-sync_playwright = _tools.browser(ok)
+sync_playwright = _tools.browser()
 
 import photo_scout_ghost as pg  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -807,5 +799,4 @@ check("an IPv6 visitor's addresses count as one", f["v6"] == 429, str(f))
 check("and it passes within a minute", f["later"] == 200, str(f))
 check("a PASS_SECRET too short to be safe is refused", R["shortSecret"] == 500, str(R["shortSecret"]))
 
-print("\nALL CHECKS PASSED" if ok else "\nSOME CHECKS FAILED")
-sys.exit(0 if ok else 1)
+finish()

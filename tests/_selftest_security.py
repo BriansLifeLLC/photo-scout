@@ -14,15 +14,11 @@ import re
 import shutil
 import sys
 import uuid
-from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import ROOT, check, finish, save_photo, scorer# noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("security")
@@ -30,12 +26,6 @@ sys.path.insert(0, str(ROOT / "hearts"))
 
 import photo_scout as ps                               # noqa: E402
 import photo_scout_ghost as pg                         # noqa: E402
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 # ---------------------------------------------------------------------------
@@ -68,8 +58,7 @@ rng = np.random.default_rng(11)
 folder = LIB / "2011 Wyoming"; folder.mkdir()
 
 def shot(name):
-    Image.fromarray(rng.integers(0, 255, (10, 15, 3), dtype=np.uint8)) \
-         .resize((800, 560), Image.BICUBIC).save(folder / name, "JPEG", quality=90)
+    save_photo(rng, folder / name)
 
 for i in range(4):
     shot(f"DSC_{i:04d}.JPG")
@@ -88,15 +77,8 @@ if os.name != "nt":
     except OSError:
         pass                     # some filesystems refuse it; not a failure
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": 5.0 + self.n * 0.1, "musiq_raw": 5.0,
-                "subject_score": 90.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
+ps.Scorer = scorer(lambda n: 5.0 + n * 0.1, 5.0, subject=90.0)
 
-ps.Scorer = FakeScorer
 ps.DEFAULT_OUT_DIR = OUT
 
 buf = io.StringIO()
@@ -502,7 +484,7 @@ os.environ["HEARTS_DB"] = str(DB)
 os.environ["HEARTS_ADMIN_TOKEN"] = "test-admin-token"
 os.environ["HEARTS_MAX_BODY"] = "4096"
 
-_tools.need("flask", ok=ok)
+_tools.need("flask")
 import app as hearts                                   # noqa: E402
 importlib.reload(hearts)
 hearts.init_db()
@@ -546,5 +528,4 @@ r = C.post(f"/api/hearts/{PID}", headers={"X-Heart-Token": str(uuid.uuid4())})
 check("and a heart still lands", r.status_code == 200 and r.json["count"] == 1,
       str(r.json))
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

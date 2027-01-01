@@ -64,6 +64,7 @@ Quote any path containing spaces, on every platform.
 | [13. Troubleshooting](#13-troubleshooting) | errors whose cause is far from the symptom |
 | [14. License](#14-license) | MIT |
 | [15. Contributing](#15-contributing) | tests, style, how to help |
+| [16. References](#16-references) | the research behind the models and checks |
 
 ---
 
@@ -73,12 +74,12 @@ Photo Scout actually understands what is in the photograph. It scores with **thr
 
 | Component | Technology | AI/ML? | Purpose |
 |---|---|---|---|
-| **Aesthetic** | [LAION-Aesthetic V2](https://laion.ai/blog/laion-aesthetics/) + [CLIP ViT-L/14](https://openai.com/index/clip/) | **Yes** | Estimates how appealing the photograph is |
-| **Aesthetic** | [MUSIQ](https://research.google/blog/musiq-assessing-image-aesthetic-and-technical-quality-with-multi-scale-transformers/) (Google Research), trained on AVA | **Yes** | Estimates how photographers would rate it |
-| **Subject** | [CLIP ViT-L/14](https://openai.com/index/clip/) | **Yes** | Determines how well the image matches desired subjects |
-| Sharpness | Re-blur test on the sharpest regions, plus a motion measure | No | Detects missed focus, blur and much straight-line motion |
+| **Aesthetic** | [LAION-Aesthetic V2](https://laion.ai/blog/laion-aesthetics/)<sup>[[1]](#ref-1)</sup> + [CLIP ViT-L/14](https://openai.com/index/clip/)<sup>[[2]](#ref-2)</sup> | **Yes** | Estimates how appealing the photograph is |
+| **Aesthetic** | [MUSIQ](https://research.google/blog/musiq-assessing-image-aesthetic-and-technical-quality-with-multi-scale-transformers/) (Google Research)<sup>[[3]](#ref-3)</sup>, trained on AVA<sup>[[4]](#ref-4)</sup> | **Yes** | Estimates how photographers would rate it |
+| **Subject** | [CLIP ViT-L/14](https://openai.com/index/clip/)<sup>[[2]](#ref-2)</sup> | **Yes** | Determines how well the image matches desired subjects |
+| Sharpness | How wide the cleanest edges are, by direction<sup>[[5]](#ref-5)</sup> | No | Detects missed focus, blur and much straight-line motion |
 | Clipping | Pixel analysis | No | Detects blown highlights/crushed blacks |
-| Deduplication | Perceptual hash | No | Groups near-identical images |
+| Deduplication | Perceptual hash<sup>[[6]](#ref-6)</sup> | No | Groups near-identical images |
 
 Photo Scout uses **CLIP's image/text similarity capability**. It has configurable categories such as:
 
@@ -90,8 +91,9 @@ Photo Scout uses **CLIP's image/text similarity capability**. It has configurabl
 - salt flats
 - night sky
 - storm light
+- beaches and coastlines
 
-It also has secondary categories such as architecture, wildlife, botanical macro, black-and-white photography, abstract texture, etc., plus "distractor" categories such as documents, food, accidental frames and test shots.
+It also has secondary categories such as architecture, wildlife, vehicles, events and crowds, botanical macro, black-and-white photography, abstract texture, etc., plus "distractor" categories such as documents, food, accidental frames and test shots.
 
 So, for example, it can effectively distinguish:
 
@@ -107,45 +109,46 @@ of them, then checks for faults they are soft on.
 
 ### Aesthetic (default weight 85%: LAION 40%, MUSIQ 45%)
 
-**[LAION-Aesthetic V2](https://laion.ai/blog/laion-aesthetics/).** A small neural network trained on hundreds of thousands of
+**[LAION-Aesthetic V2](https://laion.ai/blog/laion-aesthetics/).**<sup>[[1]](#ref-1)</sup> A small neural network trained on hundreds of thousands of
 human ratings of "how beautiful is this image." It sits on top of CLIP: CLIP turns
 the photo into a 768-number summary of its content and style, and the aesthetic
 head maps that summary to a score of roughly 1–10.
 
 This is the closest thing to a proxy for "would someone hang this on a wall."
 
-**[MUSIQ](https://research.google/blog/musiq-assessing-image-aesthetic-and-technical-quality-with-multi-scale-transformers/)** (Multi-scale Image Quality Transformer, from Google Research), trained on
-AVA: a quarter of a million photographs rated by the members of a photography
+**[MUSIQ](https://research.google/blog/musiq-assessing-image-aesthetic-and-technical-quality-with-multi-scale-transformers/)** (Multi-scale Image Quality Transformer, from Google Research),<sup>[[3]](#ref-3)</sup> trained on
+AVA:<sup>[[4]](#ref-4)</sup> a quarter of a million photographs rated by the members of a photography
 contest site. Where LAION sees a 224px summary, MUSIQ reads the whole frame at
 1024px, patch by patch, so composition and finish count as well as content.
 
 The two were weighted against photographers' own picks — which frames from a shoot
 were published, against the rest of the same shoot, across 55 shoots. Each did
 about as well as the other alone, and better together. A technical-quality model
-(NIMA, KonIQ, HyperIQA and LIQE were all tried) added nothing on curated work and
+(NIMA,<sup>[[7]](#ref-7)</sup> KonIQ,<sup>[[8]](#ref-8)</sup> HyperIQA<sup>[[9]](#ref-9)</sup> and LIQE<sup>[[10]](#ref-10)</sup> were all tried) added nothing on curated work and
 made portraits worse, so there isn't one; the checks below catch the faults instead.
 
 ### Quality checks
 
 Measurements that catch faults the models are soft on:
 
-- **Sharpness**: how sharp the *sharpest* parts of the frame are. Each small tile
-  is blurred slightly and the detail it loses is measured — sharp edges lose a
-  lot, soft ones little. Flat areas such as clear sky and still water are left
-  out, and only the sharpest few tiles count, so a sharp subject against a soft
-  background reads as sharp. When even the sharpest detail is soft, the photo
-  takes a 10-point penalty and the report says so; just above that line it
-  takes 5 points, as "may be slightly soft". A frame with almost no detail,
-  such as a nearly black night sky, is not judged.
-- **Motion**: straight-line blur keeps detail across the movement, so it can
-  slip past the sharpness check. A second measure compares how much detail each
-  direction loses; on a frame that is not clearly sharp, a strong difference
-  costs 5 points, noted as "possible motion blur". When the camera recorded its
-  shutter speed and 35mm-equivalent focal length, these move the bar: slower
-  than 1 / focal length makes shake likely, much faster rules it out, and
-  exposures of a second or more are taken to be on a tripod. The note then
-  shows them: "possible camera shake (1/15 s at 200 mm)". A photo loses points
-  for blur once at most.
+- **Sharpness**: how many pixels the cleanest edges in the frame take to go from dark
+  to light. Each edge is blurred by a known amount: a crisp one changes a lot, an
+  already soft one hardly at all, and that gives its width.<sup>[[5]](#ref-5) [[11]](#ref-11) [[12]](#ref-12) [[13]](#ref-13)</sup> Only the cleanest edges
+  count, so a sharp subject against a soft background reads as sharp, and so does a
+  crisp ridgeline under an empty sky. A clearly soft photo takes a 10-point penalty
+  and the report says so; a borderline one takes 5 points, as "may be slightly soft".
+  A frame with almost no edges is not judged.
+- **Motion**: straight-line blur widens the edges lying across the movement more than
+  the rest, so edges are measured in four directions and the widest decides. When the
+  directions differ enough, the note says "possible motion blur" and costs 5 points.
+  When the camera recorded its shutter speed and 35mm-equivalent focal length, the
+  note shows them, "possible camera shake (1/15 s at 200 mm)", and a shutter much
+  faster than 1 / focal length rules motion out. A photo loses points for blur once
+  at most.
+- **Long exposures**: at one second or longer, blur is usually a choice: silky
+  water, light trails, streaking clouds. It is still noted, with the exposure, but
+  costs nothing. Shorter deliberate blur, such as panning, can't be told from an
+  accident and loses points.
 - **Clipping**: what fraction of pixels are pure white or pure black. Blown
   highlights are the single most common reason a landscape can't be printed large.
 
@@ -154,17 +157,18 @@ Measurements that catch faults the models are soft on:
 This is the part you tune to *your own subject matter*, and it's why the script does
 something beyond generic aesthetic scoring.
 
-CLIP can compare an image against a text description and say how well they match.
+CLIP can compare an image against a text description and say how well they match.<sup>[[2]](#ref-2)</sup>
 The script defines three sets of descriptions:
 
 - **Primary** — what you are actually trying to surface. The shipped list targets
   western landscape work: red rock canyons, golden-hour peaks, wide vistas, desert
-  terrain, alpine lakes, salt flats, night sky, storm light. **Replace these with
+  terrain, alpine lakes, salt flats, night sky, storm light, beaches and coastlines. **Replace these with
   descriptions of your own subject matter** — it is the single highest-leverage
   change you can make.
 - **Secondary** — worth flagging when strong, but not the main target: architecture,
   environmental portraits, wildlife, botanical macro, nature detail, high-contrast
-  black and white, abstract texture, roadside americana. Discounted to 80% so the
+  black and white, abstract texture, roadside americana, vehicles, events and crowds.
+  Discounted to 80% so the
   primary subject still floats to the top, while a genuinely strong outlier surfaces
   anyway.
 - **Distractors** — things that should *not* surface: accidental frames, casual
@@ -185,6 +189,12 @@ subject?" is a live question — a general archive rather than a focused body of
 The report also records *which* description matched, so you can filter for "show me
 everything that read as desert terrain."
 
+CLIP can only choose from the descriptions in the script, so a subject that isn't
+listed gets the nearest one that is. When the distractors outweigh every subject (a
+subject score under 50), that match is a weak guess, and the card says "No clear
+subject" instead. This changes the wording, not the score. The cutoff is
+`SUBJECT_LABEL_MIN`, and the CSV files keep the closest match either way.
+
 ### Composite
 
 ```
@@ -197,7 +207,7 @@ Without MUSIQ (`--no-musiq`, or if it cannot load), LAION carries the whole 85%.
 **Resolution is not in that formula, on purpose.** See [Resolution is reported,
 never scored](#resolution-is-reported-never-scored) below.
 
-Then banded into `TOP PICK` (78+), `STRONG` (66+), `MAYBE` (54+), `PASS`.
+Then banded into `TOP PICK` (78+), `STRONG` (66+), `MAYBE` (54+), `LOW`.
 
 **Those defaults are placeholders, and the script replaces them automatically.**
 At the end of a scoring run it fits the scale to your own library (section 8).
@@ -217,13 +227,22 @@ seconds. Only changes to what the models actually see — the subject prompts,
 the camera generated. The script extracts that instead of demosaicing the Bayer sensor data —
 about 40x faster, and irrelevant to the outcome since everything gets resized to
 512px for scoring anyway. It falls back to a half-resolution demosaic if a preview
-is missing or too small. EXIF orientation is applied so portrait shots aren't
-scored sideways.
+is missing or too small. When the preview is under 1600px, as some editors leave
+it, blur alone is judged on the demosaic, which makes those files slower. EXIF
+orientation is applied so portrait shots aren't scored sideways.
 
 **Near-duplicate collapsing.** Most libraries contain long runs — `DSC_0049` through
 `DSC_0081`, bracketed and burst frames of one composition. The script computes a 64-bit perceptual hash (a "difference hash": resize to 9x8 grayscale,
-emit one bit per horizontal brightness comparison), groups anything within 5 bits of
+emit one bit per horizontal brightness comparison),<sup>[[6]](#ref-6)</sup> groups anything within 5 bits of
 another, and keeps only the highest-scoring frame as the group's representative.
+
+The hash sees the broad pattern of light, not the subject, so two sunsets over
+different lakes can match. To belong to a group, a photograph has to match the group's
+best frame itself, and be from the same shoot: the same top-level folder. Frames of one
+shoot taken within 10 minutes of each other may differ by up to 8 bits, because a burst
+drifts. Photographs in different folders only count as duplicates when they were taken at
+the same second, like an edited copy filed elsewhere, or, if either has no date, when
+their hashes are identical.
 
 This correctly handles `DSC_0631.NEF` / `DSC_0631 (2).NEF` pairs, which are common
 after a card recovery or a careless import: different timestamps and file sizes mean
@@ -292,8 +311,8 @@ meme is not a landscape.
 The test is dimensional rather than by file type, because a JPEG can be either:
 
 ```bash
-python photo_scout.py --root /path/to/photos --min-edge 800   # stricter
-python photo_scout.py --root /path/to/photos --min-edge 0     # score everything
+python photo_scout.py --min-edge 800   # stricter
+python photo_scout.py --min-edge 0     # score everything
 ```
 
 - **The shorter side is what counts**, because it is the dimension that survives
@@ -322,7 +341,7 @@ let them. MUSIQ is handed pixels directly and its output shifts with input size,
 45 MP body would quietly out-score a 12 MP one on identical scenes. Sharpness
 measures climb with pixel count, reporting "sharper" when they mean "bigger". So
 every image is normalized to fixed canvases before anything measures it — longest
-side 1024px for MUSIQ and the sharpness check, 512px for CLIP, which resizes to
+side 1600px for the sharpness check, 1024px for MUSIQ, 512px for CLIP, which resizes to
 224 internally anyway.
 
 The reasoning: resolution is a fact about the *file*, not a quality of the
@@ -385,31 +404,54 @@ python photo_scout.py --root /path/to/photos --folder "2011-06-28 Yellowstone"
 ```
 
 Open `_photo_scout/report.html`. Look at what it called a TOP PICK and
-what it called a PASS. If the balance is wrong, adjust the weights at the top of the
+what it called LOW. If the balance is wrong, adjust the weights at the top of the
 script and run `--calibrate`, or adjust the prompt lists and run `--rescore`.
 
 When you're happy with the calibration, turn it loose on everything:
 
 ```bash
-python photo_scout.py --root /path/to/photos
+python photo_scout.py
 ```
 
 Ctrl+C any time. The same command resumes.
+
+**`--root` is only needed the first time.** The output folder remembers its library, so later
+runs find it by themselves.
+
+### One library for each output folder
+
+An output folder holds one library. If you give it a different `--root`, the run stops, changes
+nothing and tells you the options:
+
+- **For a folder inside the library,** use `--folder`.
+- **For a second library,** add `--out` with a folder of its own. Use the same `--out` whenever you
+  work with that library, publishing included:
+
+  ```bash
+  python photo_scout.py --root /path/to/other/photos --out ./other_scout
+  python photo_scout.py --out ./other_scout --report-only
+  ```
+- **To replace the library,** or if you've moved it, add `--reset`, which erases its scores and
+  starts again.
+
+This keeps photographs from one library from turning up in another's report or gallery.
 
 ### Options
 
 | Flag | Effect |
 |---|---|
+| `--root DIR` | Your photo library. Needed the first time; after that the output folder remembers it |
 | `--folder "NAME"` | Score only that subfolder — **scoping applies to scoring, not to the report** (see below) |
 | `--limit 50` | Stop after 50 new images — good for a quick calibration pass |
 | `--rescore` | Run the models on every photo again, even ones already scored (use after changing the prompts) |
 | `--reset` | Delete all previous results and start over (see below) |
 | `--yes` | Skip the `--reset` confirmation |
 | `--report-only` | Rebuild the reports from the database, score nothing |
+| `--omit-hidden` | Leave the photographs you've hidden out of the report file altogether, for sharing (see section 11). The Ghost script leaves them out by default and has `--show-hidden` instead |
 | `--strong-top` | Make a report of only the top picks and strong photographs, instead of the full one (see section 6) |
 | `--view all` | Open the report on every photograph instead of the folder index |
 | `--folder-outline "#b09468"` | Outline color of the folder tiles |
-| `--out DIR` | Where everything is written (default `_photo_scout/` beside the script). Must not be inside the library, or contain it |
+| `--out DIR` | Where everything is written, for one library (default `_photo_scout/` beside the script). Must not be inside the library, or contain it |
 | `--calibrate` | Refit the score curve now, rather than when the library has next grown by 10%. Seconds, no models (normally automatic — see section 8) |
 | `--no-calibrate` | Don't calibrate automatically after scoring |
 | `--no-previews` | Skip the large JPEGs the lightbox displays (saves ~900 MB) |
@@ -426,7 +468,7 @@ Ctrl+C any time. The same command resumes.
 ### Starting completely over
 
 ```bash
-python photo_scout.py --root /path/to/photos --reset
+python photo_scout.py --reset
 ```
 
 It prints what will go — how many scored results, thumbnails, previews and
@@ -456,6 +498,7 @@ it — the run that follows re-fits the scale automatically.
 | Changed the subject prompts or `SCORING_SIZE` | `--rescore` — re-scores, keeps the database |
 | One folder needs redoing | `--rescore --folder "NAME"` |
 | Genuinely want a clean slate | `--reset` |
+| Moved the library, or want a different one here | `--root /new/place --reset` |
 
 `--rescore` re-scores and overwrites in place, which is almost always what you want.
 A true `--reset` is only needed to clear stale rows out of the database — for
@@ -489,6 +532,31 @@ Either way it is one-time, free, and resumable.
 
 ## 6. Output
 
+### A private workbench and a public window
+
+Photo Scout makes two kinds of page, and they start from opposite ends on purpose.
+
+**The local report is your workbench.** It lives on your computer and only you see it, so it
+shows you everything: every rating from TOP PICK to LOW, the near-duplicates behind a checkbox,
+and the photographs you've hidden behind a button. You can't judge what you can't see. Flags take
+things away.
+
+**The Ghost gallery is a public window.** Anyone might be looking, so it starts with the least:
+your highest-rated photographs, one from each group of near-duplicates, and nothing you've hidden.
+Flags add things, and forgetting one never puts more online than you meant to.
+
+| | Local report | Ghost gallery |
+|---|---|---|
+| Ratings | All of them. `--strong-top` makes one of only TOP PICK and STRONG | Only TOP PICK and STRONG. `--all-photos` adds MAYBE and LOW, after asking |
+| Near-duplicates | Behind a checkbox | Never |
+| Photographs you ticked **hide** on | Behind the **Hidden** button. `--omit-hidden` leaves them out | Left out. `--show-hidden` puts them in, after asking |
+| Photographs in a `hide_from_photo_scout` folder | Never | Never |
+
+What you hide while working in the report is what stays off the gallery, once you've saved it:
+see [Hiding photographs](#11-hiding-photographs).
+
+### The files
+
 Everything lands in `_photo_scout/` beside the script (override with `--out`):
 
 - **`report.html`** — the master report. It opens on an index of your folders,
@@ -498,7 +566,7 @@ Everything lands in `_photo_scout/` beside the script (override with `--out`):
   choose is remembered. A card shows its thumbnail, verdict badge, score and
   one-sentence feedback; click a thumbnail to open it full-window in the
   lightbox. Filter buttons for TOP PICK / STRONG /
-  MAYBE / PASS, a checkbox to reveal near-duplicates, and a search box for folder
+  MAYBE / LOW, a checkbox to reveal near-duplicates, and a search box for folder
   or filename. Under each thumbnail the folder takes one line and the capture date,
   time and pixel dimensions the next — dimensions because resolution is deliberately
   excluded from the score, so the judgment is yours, and on a separate line because
@@ -512,7 +580,7 @@ Everything lands in `_photo_scout/` beside the script (override with `--out`):
 - **`report_strong_top.html`** and **`.csv`** — only the top picks and strong
   photographs, when you run with `--strong-top`. The full report's files are left as
   they were. To make it from what is already scored, in seconds:
-  `python photo_scout.py --root /path/to/photos --report-only --strong-top`
+  `python photo_scout.py --report-only --strong-top`
 - **`logs/`** — what each run printed, one file per run, with the full details of
   any error. The newest 20 are kept. They name your folders and files, so look
   one over before posting it in a bug report.
@@ -564,6 +632,11 @@ same code for deciding what counts as one folder: only the top level, with any
 date stripped off, so `2010-03-12 - Arches National Park` and its `Publish`
 subfolder are one gallery called *Arches National Park*. Anything loose at the
 top of the library collects under **Unfiled**, always last.
+
+Click the folder name on any card to open that folder with everything in it: the search,
+the tags picked in it, the rating and the photos/video choice are cleared. Near-duplicates
+stay behind their checkbox, and **Visible** and **Hidden** stay as they were. **open folder** opens the real folder on
+your computer instead.
 
 The sort box serves both views and each keeps its own choice. The index has no
 **Score** and no **File name**, a folder having neither of its own; inside a
@@ -668,7 +741,7 @@ The two that matter most:
   taste of its raters and under-rates subtle, minimalist and high-key work — in
   fine-art landscape, often the strongest work in the folder. Use the shortlist to cut
   thousands down to a few hundred worth your attention, then trust your own eye.
-  Do not delete anything on the strength of a `PASS`.
+  Do not delete anything on the strength of a `LOW` rating.
 - **The subject matcher only knows the prompts you give it.** If your own work
   keeps landing in the secondary tier, add prompts describing your actual
   photographs to `PRIMARY_PROMPTS`. This is the highest-leverage knob in the
@@ -687,8 +760,8 @@ has moved by more than 10% since the last fit. Small additions leave it alone;
 scoring another 40 folders re-fits it. The log says which happened.
 
 ```bash
-python photo_scout.py --root /path/to/photos --calibrate      # force a re-fit now
-python photo_scout.py --root /path/to/photos --no-calibrate   # leave the defaults alone
+python photo_scout.py --calibrate      # force a re-fit now
+python photo_scout.py --no-calibrate   # leave the defaults alone
 ```
 
 Without a calibration, the fixed cutoffs in `VERDICT_BANDS` decide the verdicts.
@@ -707,7 +780,7 @@ good it was.
 `--calibrate` reads the raw model outputs already stored in the database, stretches
 the observed 2nd–99th percentile across 0–100, and then sets the band cutoffs by
 percentile of the result: **top 5% TOP PICK, next 15% STRONG, next 30% MAYBE,
-bottom half PASS**. It writes `calibration.json` and every later run
+bottom half LOW**. It writes `calibration.json` and every later run
 honors it, so newly scored folders are judged on the same scale.
 
 Change the proportions by editing `BAND_QUANTILES` in the script and re-running
@@ -753,7 +826,7 @@ After changing the weights, also refit the curve, since the new scores spread
 differently:
 
 ```bash
-python photo_scout.py --root /path/to/photos --calibrate
+python photo_scout.py --calibrate
 ```
 
 With fewer than 30 scored photos there is too little to fit a curve, so it says so
@@ -786,7 +859,7 @@ walker picks up `.mp4 .mov .m4v .avi .mkv .mts .m2ts .wmv .mpg .mpeg .mxf .3gp
 same three models. One command covers the whole library:
 
 ```bash
-python photo_scout.py --root /path/to/photos
+python photo_scout.py
 ```
 
 `ffmpeg` is invoked as a subprocess from inside Python — you never type an ffmpeg
@@ -918,14 +991,14 @@ the box does both jobs.
 
 Tags are personal. Each person adds their own, for their own searching and sorting, and
 nobody else sees them. This is true of the local reports (`report.html` and
-`report_strong_top.html`) and of a gallery published to Ghost: Photo Scout never builds
-tags into a page, and never sends them anywhere. They do not affect scores or rankings.
+`report_strong_top.html`) and of a gallery published to Ghost: Photo Scout never sends tags
+anywhere, and never builds them into a page. They do not affect scores or rankings.
 
 **Tags save in your browser as you type.** Open the page again at the exact same URL,
 in the same browser (Chrome, for example), and they are still there, even after a
 rebuild or a `--reset`. A different browser or computer starts without them, and
 clearing the browser's site data erases them. Each page has its own URL, so each keeps
-its own tags.
+its own tags. A gallery on Ghost keeps them when you rename its page there.
 
 ### Saving and loading tags
 
@@ -946,7 +1019,8 @@ photographs are stored.
 Photo Scout cannot see the tags in your browser. To have them in the `tags` column of
 the CSV files, put `tags.json`, under exactly that name, in the output folder
 (`_photo_scout/`) and run with `--report-only` (add `--strong-top` for the shortlist).
-That is all the file is used for there. `--reset` does **not** delete or change it.
+The only other thing the file does there is hide photographs — see
+[Hiding from the report](#hiding-from-the-report). `--reset` does **not** delete or change it.
 
 ### A gallery without tags
 
@@ -956,6 +1030,78 @@ under the photographs, no **Save tags** or **Load tags**, and no tags in the sea
 ---
 
 ## 11. Hiding photographs
+
+There are two ways to keep photographs out: tick **hide** on a card, or move them into a
+folder with a special name. Ticking is quicker; the folder is safer.
+
+| | **hide** box | `hide_from_photo_scout` folder |
+|---|---|---|
+| Good for | Tidying the gallery: weak or repetitive photographs | Anything truly private |
+| Scored, with a thumbnail and preview made | Yes | No, never even opened, if it was there before the first scan |
+| In the local report | Yes, with **Hidden** turned on | No |
+| On a normal Ghost page | No | No |
+| On a Ghost page made with [`--show-hidden`](#showing-hidden-photographs-on-ghost) | **Yes, and its image is uploaded** | No |
+| Depends on | `tags.json` being saved, and the file staying where it is | Only the folder's name |
+
+**The local report and the Ghost page treat hidden photographs in opposite ways by default**,
+because only you see one of them, and anyone might see the other:
+
+| | Local report (`photo_scout.py`) | Ghost page (`photo_scout_ghost.py`) |
+|---|---|---|
+| By default | **Has them.** The report opens without them, and **Hidden** shows them | **Never has them.** No hide boxes and no buttons either |
+| The flag that changes it | `--omit-hidden` leaves them out, for a report to share | `--show-hidden` puts them in, after asking |
+
+Each flag belongs to its own script. Neither one affects a `hide_from_photo_scout` folder, whose
+photographs are left out of both.
+
+### Hiding from the report
+
+Every card in the local reports has a small **hide** box beside **open folder**. Tick it
+and the photograph disappears, along with its near-duplicates — otherwise the next best
+frame of the same moment would only take its place. **Undo** in the message puts them back.
+
+Once something is hidden, two buttons appear in the toolbar, **Visible** and **Hidden**, each
+on or off by itself. A report opens with only **Visible** on. Turn on **Hidden** as well to see
+hidden photographs among the rest, marked **HIDDEN**, or only **Hidden** to see just those,
+near-duplicates included. They work the same in **All photos**, in the folder index and inside
+a folder, and the folders' counts and covers follow them. Untick **hide** on a hidden
+photograph to bring it and its near-duplicates back.
+
+That much happens in your browser. To keep them out of the CSV files and off Ghost too:
+
+1. Click **Save tags** and put `tags.json` in the output folder (`_photo_scout/`),
+   replacing the one there.
+2. Run with `--report-only` to rebuild the CSV files.
+3. Publish as usual. Hidden photographs are left off the page, and the run says how many.
+   Images uploaded earlier need clearing separately — see
+   [Already published to Ghost?](#already-published-to-ghost).
+
+They are saved as a list, `hidden_photos`, inside `tags.json`.
+
+**To share a report without them**, add `--omit-hidden` to a run, such as
+`--report-only --omit-hidden`. The hidden photographs are left out of the report file
+altogether, not just out of sight, and so are the hide boxes and the two buttons. Only
+photographs saved in `tags.json` count, so do step 1 first. It writes the same file, so run
+again without it to get the boxes back. Their images stay in the `thumbs` and `previews`
+folders: if you share the whole output folder, they go with it.
+
+Photo Scout guards against hidden photographs coming back by accident:
+
+- If something hidden last time no longer is, because `tags.json` or the near-duplicates
+  have changed, the next run warns you,
+  and publishing asks before including it. With nobody at the keyboard it stops, unless
+  `--yes` is given. It remembers through `hidden_photos.json` in the output folder, which
+  `--reset` keeps.
+- If `tags.json` can't be read, nothing is published until it's fixed or removed.
+- The photographs it hides are hidden in both reports, `report.html` and
+  `report_strong_top.html`, so tags saved from either one keep them.
+
+**Hiding goes by where the file is.** Move or rename a hidden photograph and it's no longer
+hidden; the run says when a hidden photograph isn't where it was. A finished gallery has no
+hide box: tags there belong to each visitor and change nothing for anyone else. To hide
+photographs from the web, publish with [`--show-hidden`](#showing-hidden-photographs-on-ghost).
+
+### Hiding with a folder
 
 Some photographs should not be scored, shortlisted, or published — client work,
 family pictures, anything that is not yours to license. Rather than moving them
@@ -1003,9 +1149,10 @@ them with no rescore.
 
 ### If the drive isn't plugged in
 
-If the library cannot be reached at all — an external drive unplugged, a network
-share unmounted — the existence check is skipped entirely and the report is built
-from the database alone. You will see:
+Scoring, `--rescore` and `--reset` need your photographs, so they stop if the library can't be
+reached — an external drive unplugged, a network share unmounted. `--report-only` and
+`--calibrate` work from what is saved, so they carry on. The existence check is skipped
+entirely and the report is built from the database alone. You will see:
 
 ```
 Note:      /path/to/photos is not reachable, so the report is built from the
@@ -1022,7 +1169,7 @@ risk putting them online, it stops and asks you to connect the drive.
 
 ### What is and isn't matched
 
-The name must be the whole folder name. Case doesn't matter, and stray spaces are
+This is about folders. The name must be the whole folder name. Case doesn't matter, and stray spaces are
 ignored, so `Hide_From_Photo_Scout` works. These do **not** hide anything:
 
 | Name | Hidden? |
@@ -1049,6 +1196,13 @@ self-hosted Ghost, `--ghost-cleanup` can then clear them — see
 `photo_scout_ghost.py` publishes the shortlist as a page on a
 [Ghost](https://ghost.org) site via its Admin API. It is optional; nothing in the
 scorer needs it.
+
+The gallery deliberately shows less than your own report does; see
+[A private workbench and a public window](#a-private-workbench-and-a-public-window).
+`--all-photos` publishes the MAYBE and LOW photographs too. Publishing again without it
+takes them off the page; their images stay where they were uploaded until you clear them
+(see [Removing unused files](#removing-unused-files) or
+[Clearing old images out of Ghost](#clearing-old-images-out-of-ghost)).
 
 It uploads thumbnails and previews to Ghost, keyed by a hash of
 each photograph's relative path, so republishing uploads only photographs that are
@@ -1187,7 +1341,8 @@ leave only folders that still contain a match, and each tile's mosaic updates to
 the matching photographs, so a search for *night* leaves every folder wearing its
 best night frame. Inside a folder the lightbox walks that folder only and stops
 at its edges, and the sort box drops its Folder A–Z and Folder Z–A options,
-which sort nothing when every photograph shares the folder. `--view all`
+which sort nothing when every photograph shares the folder. The folder name on a card
+opens that folder with the search, tags, rating and **Liked** filter cleared. `--view all`
 publishes a page that opens flat instead.
 
 The published gallery has the same slideshow: open a photograph and press
@@ -1298,6 +1453,11 @@ instead of Ghost's storage — Backblaze B2, Amazon S3, or any other service tha
 speaks the S3 API. The local report is unaffected, and without the flag the
 publisher works exactly as before.
 
+It also takes less space. Ghost keeps each upload plus its own compressed copy, while a
+bucket holds only the upload. For example, a gallery of about 2,700 photographs would use
+about 500 MB in a bucket, or about 850 MB in Ghost. These are estimates based on our own
+test photographs; your mileage may vary.
+
 A small Cloudflare Worker, `worker/images.js`, serves the photographs from your
 own domain at `/psc-img/`. The bucket itself stays private, so a photograph can
 only be fetched through the Worker, and the Worker only hands one over to a
@@ -1323,14 +1483,14 @@ python photo_scout_ghost.py --site https://example.com --slug photo-scout --acce
 
 | Flag | Purpose |
 |---|---|
-| `--s3-upload bucket/folder` | Upload images to this bucket and folder (`s3://` in front is optional). Each gallery gets its own subfolder named after its slug |
+| `--s3-upload bucket/folder` | Upload images to this bucket and folder (`s3://` in front is optional). Each gallery gets its own subfolder, named after the slug it was first published under |
 | `--s3-profile NAME` | A profile in `~/.aws/credentials` and `~/.aws/config` holding the key and the endpoint. Otherwise the standard `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` variables. Keys are never taken on the command line |
 | `--s3-endpoint URL` | The service's endpoint when the profile does not set one, e.g. `https://s3.us-west-004.backblazeb2.com`. Leave it out for Amazon S3 |
 | `--s3-provider aws\|b2\|s3` | Which kind of service it is, when the endpoint does not make that obvious |
 | `--s3-image-url URL` | Where the gallery loads images from. Defaults to `/psc-img` on your site, the Worker's route |
 | `--s3-check` | Test the whole path — upload a file, fetch it back through the Worker, delete it, read the bucket's rules — and stop. Run it once after setup |
 | `--s3-delete [list\|soft\|delete\|force]` | After publishing, find the files in this gallery's bucket folder that it no longer uses. `list` (the default) shows them and the bucket's lifecycle; `soft` removes them recoverably, following the bucket's versioning and lifecycle; `delete` erases them now; `force` erases them past the more-than-half warning. See [Removing unused files](#removing-unused-files) |
-| `--yes`, `-y` | Answer yes to any question the run stops to ask, such as confirming `--s3-delete`, so it can run unattended. Use with caution |
+| `--yes`, `-y` | Answer yes to any question the run stops to ask, such as confirming `--s3-delete`, so it can run unattended. It never replaces a page Photo Scout did not make. Use with caution |
 
 Each image is named for its content as well as its photograph, so an edited
 photograph goes up under a new name and every name can be cached for a year.
@@ -1363,8 +1523,9 @@ A removal covers three things: Photo Scout images in the gallery's folder that t
 gallery no longer shows; anything else in that folder, which this tool never puts
 there; and `--s3-check` test files over an hour old. It never touches the images the
 gallery shows, and never looks outside the gallery's own folder, so other galleries
-are safe, and a gallery you delete from Ghost leaves its folder behind for you to
-remove in the bucket yourself.
+are safe. `soft`, `delete` and `force` remove nothing if another page or post shows an
+image from the folder. A gallery you delete from Ghost leaves its folder behind for you to
+remove in the bucket yourself; [`--list-galleries`](#finding-your-galleries) finds them.
 
 Each option asks before doing anything; adding `--yes` skips the interactive
 confirmation prompts and acts immediately. Use with caution. Without `--yes` and with
@@ -1437,6 +1598,109 @@ images uploaded there cannot be removed. On Ghost(Pro), use `--s3-upload` from t
 start. Publishing at all needs the Admin API, which Ghost(Pro) includes from the
 Publisher plan up.
 
+### Updating, renaming and deleting a gallery
+
+Before anything is uploaded, the run shows where the gallery is going, what will be on it and how
+much will be sent, and asks once. `--yes` answers in advance, which an unattended run needs. It also
+checks whether a page is already at `--slug`:
+
+- **A Photo Scout gallery is there.** It shows the page as it is now and as it will be. Anything to look at first is marked `!`, such
+  as hidden photographs going on the page, a change of access, or the page going offline, because
+  `--status` is `draft` unless you say otherwise.
+- **Photo Scout didn't make the page.** The run stops. Such a page is never replaced, not even
+  with `--yes`.
+
+It looks again just before saving, in case the page changed while the images were uploading. The
+run ends with the page's address and anything left to do. On a screen both are in color; set
+`NO_COLOR` to turn that off.
+
+**You can rename a gallery in Ghost** by changing the page's URL there. Photo Scout keeps each
+page's ID, which stays the same, so it recognizes the gallery at its new address:
+
+- Publishing to the **new** slug updates it as usual.
+- Publishing to the **old** slug asks whether to update the renamed gallery, make a separate one
+  at the old address, or stop. With nobody at the keyboard it stops; `--new-gallery` chooses a
+  separate one.
+- In a bucket, the gallery keeps its folder under the old name, so nothing is uploaded again. A
+  separate gallery at the old slug gets its own folder, such as `utah-2`.
+- Visitors keep their tags, which go with the gallery rather than its address.
+
+Links to the old address stop working unless you add a redirect in Ghost.
+
+**You can publish a deleted gallery again** with the same `--slug`. The run says it was deleted. Images still in the bucket are
+used again. Its access setting went with the page, so if it was limited to members, the run warns
+you that the new page is open to everyone.
+
+#### Finding your galleries
+
+```powershell
+python photo_scout_ghost.py --list-galleries
+```
+
+On its own, this lists what was published from this computer, and needs no keys. Add more to see
+more:
+
+| Add | To see |
+|---|---|
+| `--site https://example.com`, with the Ghost key set | Each gallery's page, and whether it is published, a draft, renamed or deleted |
+| `--s3-upload bucket/folder`, with its profile or keys | What is in the bucket now: files, sizes, and how many no gallery uses. This finds folders left by deleted galleries |
+
+It deletes nothing in Ghost or the bucket. To remove a deleted gallery's images, delete its folder
+in your bucket's console, and only that folder. The next `--list-galleries` with both of the above
+then drops the gallery from the list. For a deleted gallery with its images in Ghost, it asks
+whether to stop listing it, since Ghost can't say whether the images are gone. For unused files in a gallery that is still there, see
+[Removing unused files](#removing-unused-files). For images stored in Ghost, see
+[Clearing old images out of Ghost](#clearing-old-images-out-of-ghost).
+
+A publish with `--s3-upload` also mentions deleted galleries that still have files in the bucket.
+
+### Showing hidden photographs on Ghost
+
+A Ghost page never has the photographs you've hidden, unless you ask for them with
+`--show-hidden`. That page then works like a local report: a **hide** box under every
+photograph, the **Visible** and **Hidden** buttons, and the hidden photographs among the rest.
+It's a way to look a gallery over, and change what's hidden, from a phone or another computer.
+
+```bash
+python photo_scout_ghost.py --site https://example.com --show-hidden --status draft
+```
+
+It says what that means and asks before uploading anything. `--yes` answers in advance; with
+nobody there to answer, nothing is published.
+
+**What it exposes:**
+
+- **Anyone who can open the page can see the hidden photographs**, with one press of **Hidden**.
+  Their names and folder names are in the page as well. Keep it a draft, or limit it with
+  `--access members`, `paid` or `tiers`.
+- **Their images are uploaded, and stay there after you take them off the page.** Images stored
+  in Ghost open for anyone who has their link, even when the page is a draft or members-only.
+  With `--s3-upload`, the image Worker applies the page's own access to them.
+- **It is the same page.** `--status draft` takes a live gallery offline until you publish it
+  again. To leave that one alone, use another `--slug`, and delete the extra page when you've
+  finished: Ghost cleanup counts images on a draft as still in use.
+
+It doesn't change which ratings are published: a hidden photograph rated MAYBE or LOW needs
+`--all-photos` as well. With both flags, one question covers both.
+
+Photographs in a `hide_from_photo_scout` folder never appear, with or without the flag.
+
+**To change what's hidden from there:**
+
+1. Tick or untick **hide**. Your choices stay in that browser until you save them.
+2. Press **Save tags & hidden** and put the file, `psc-web-hidden.json`, in the output folder
+   (`_photo_scout/`). A name like `psc-web-hidden (1).json` is fine too.
+3. The next run of either script puts the choices in `tags.json`, where the local report finds
+   them, and renames the file to `psc-web-hidden.json.done`.
+
+The tags in that file load back into the Ghost page with **Load tags**. Photo Scout itself only
+takes what was hidden or unhidden.
+
+**To take them off again**, publish without `--show-hidden`. Their images are still on the server
+at that point, so clear them out as well: `--s3-delete soft` on that same run for a bucket, or
+`--ghost-cleanup list` afterward for a self-hosted Ghost. Before that run they still count as in
+use, so cleaning up first does nothing.
+
 ### Accessibility
 
 Both pages — the local report and the published gallery — are built to meet
@@ -1472,6 +1736,10 @@ inherits whatever spacing your theme gives its content. Three flags adjust the f
 | `--gap 8` | Space above and below the gallery (default 8). Themes often set a large margin here — Ghost's own default is `max(12vmin, 64px)`, which is a visible hole on a tall screen. This replaces it. Negative values tuck the gallery up closer |
 | `--max-width 1800` | How wide the grid may grow, in pixels |
 | `--column-width 260` | Minimum column width; smaller means more columns |
+| `--all-photos` | Publish every rating: adds the MAYBE and LOW photographs, and a button for each. Without it only TOP PICK and STRONG are published. Asks first, saying how many it adds and who will be able to see them; `--yes` answers in advance. Near-duplicates and photographs you've hidden are still left out |
+| `--show-hidden` | Include the photographs you've hidden with the **hide** box, with the hide boxes and the **Visible** and **Hidden** buttons. Without it they are never published. Asks first (see [Showing hidden photographs on Ghost](#showing-hidden-photographs-on-ghost)) |
+| `--new-gallery` | When the gallery that was at `--slug` has been renamed in Ghost: make a new, separate one there without asking. See [Updating, renaming and deleting a gallery](#updating-renaming-and-deleting-a-gallery) |
+| `--list-galleries` | List your galleries and stop. See [Finding your galleries](#finding-your-galleries) |
 | `--no-tags` | Leave tagging out of the page: no tag box, no Save tags or Load tags, no tags in the search box |
 | `--view all` | Open the gallery flat, every photograph on one page, instead of on the folder index. A visitor can switch either way whatever this is set to |
 | `--folder-outline "#b09468"` | Outline color of the folder tiles. The tiles keep the page's own background; a color too dark to see against it is lifted until it is |
@@ -1521,7 +1789,7 @@ before percentiles mean anything; below that it falls back to the shipped defaul
 which squash everything together. Score a few more folders, or force a fit:
 
 ```bash
-python photo_scout.py --root /path/to/photos --calibrate
+python photo_scout.py --calibrate
 ```
 
 ### Package files being scored as photographs
@@ -1645,7 +1913,7 @@ Full detail — ground rules, how to run the tests, style — is in
 anything inside `--root`. This is the one rule with no exceptions, and
 `tests/_selftest_readonly.py` exists to prove it.
 
-**Prove it, don't assert it.** Twenty-four suites live in `tests/`; run them
+**Prove it, don't assert it.** Twenty-eight suites live in `tests/`; run them
 with `python tests/run_all.py`. Several real bugs here were
 caught only because a test drove an actual browser rather than inspecting the
 generated HTML. When you fix something, add the test that would have caught it, and
@@ -1665,3 +1933,86 @@ Plain Python, no framework. Standard library wherever it is reasonable — the h
 service is Flask because that is genuinely simpler than hand-rolling one, but the
 Ghost client mints its own JWTs rather than adding a dependency for thirty lines of
 HMAC. Keep it that way unless a dependency really pays for itself.
+
+---
+
+## 16. References
+
+The models, datasets and published methods Photo Scout uses. The numbers in the text
+above link here. BibTeX for all of them is in
+[docs/references.bib](docs/references.bib).
+
+**Models and their training data**
+
+1. <a id="ref-1"></a>Schuhmann, C. (2022). *LAION-Aesthetics.* LAION.
+   [Post](https://laion.ai/blog/laion-aesthetics/) ·
+   [code and weights](https://github.com/christophschuhmann/improved-aesthetic-predictor).
+   The first aesthetic score.
+2. <a id="ref-2"></a>Radford, A., et al. (2021). *Learning Transferable Visual Models
+   From Natural Language Supervision.* ICML.
+   [Paper](https://proceedings.mlr.press/v139/radford21a.html).
+   CLIP: matches subjects, and feeds LAION's score.
+3. <a id="ref-3"></a>Ke, J., Wang, Q., Wang, Y., Milanfar, P., & Yang, F. (2021).
+   *MUSIQ: Multi-Scale Image Quality Transformer.* ICCV.
+   [DOI](https://doi.org/10.1109/ICCV48922.2021.00510).
+   The second aesthetic score; `musiq.py` is a port of Google's code.
+4. <a id="ref-4"></a>Murray, N., Marchesotti, L., & Perronnin, F. (2012). *AVA: A
+   Large-Scale Database for Aesthetic Visual Analysis.* CVPR.
+   [DOI](https://doi.org/10.1109/CVPR.2012.6247954).
+   The ratings our MUSIQ model learned from.
+
+**Methods in the checks**
+
+5. <a id="ref-5"></a>Zhuo, S., & Sim, T. (2011). *Defocus map estimation from a single
+   image.* Pattern Recognition, 44(9).
+   [DOI](https://doi.org/10.1016/j.patcog.2011.03.009).
+   Blurring an edge by a known amount to work out how blurred it already was. The
+   sharpness check uses the same approach.
+6. <a id="ref-6"></a>Krawetz, N. (2013). *Kind of Like That.* The Hacker Factor Blog.
+   [Post](https://www.hackerfactor.com/blog/index.php?/archives/529-Kind-of-Like-That.html).
+   The difference hash that finds near-duplicates.
+
+**Models we tried and left out**
+
+7. <a id="ref-7"></a>Talebi, H., & Milanfar, P. (2018). *NIMA: Neural Image
+   Assessment.* IEEE Transactions on Image Processing, 27(8).
+   [DOI](https://doi.org/10.1109/TIP.2018.2831899).
+8. <a id="ref-8"></a>Hosu, V., Lin, H., Szirányi, T., & Saupe, D. (2020). *KonIQ-10k:
+   An Ecologically Valid Database for Deep Learning of Blind Image Quality
+   Assessment.* IEEE Transactions on Image Processing, 29.
+   [DOI](https://doi.org/10.1109/TIP.2020.2967829).
+   The dataset behind the version of MUSIQ we tested for technical quality.
+9. <a id="ref-9"></a>Su, S., et al. (2020). *Blindly Assess Image Quality in the Wild
+   Guided by a Self-Adaptive Hyper Network.* CVPR.
+   [DOI](https://doi.org/10.1109/CVPR42600.2020.00372). HyperIQA.
+10. <a id="ref-10"></a>Zhang, W., Zhai, G., Wei, Y., Yang, X., & Ma, K. (2023). *Blind
+    Image Quality Assessment via Vision-Language Correspondence: A Multitask Learning
+    Perspective.* CVPR.
+    [Paper](https://openaccess.thecvf.com/content/CVPR2023/html/Zhang_Blind_Image_Quality_Assessment_via_Vision-Language_Correspondence_A_Multitask_Learning_CVPR_2023_paper.html).
+    LIQE.
+
+**Background to the sharpness check**
+
+11. <a id="ref-11"></a>Marziliano, P., Dufaux, F., Winkler, S., & Ebrahimi, T. (2002).
+    *A No-Reference Perceptual Blur Metric.* ICIP.
+    [DOI](https://doi.org/10.1109/ICIP.2002.1038902).
+    Earlier work that judges blur by how wide the edges are.
+12. <a id="ref-12"></a>Crété, F., Dolmière, T., Ladret, P., & Nicolas, M. (2007). *The
+    Blur Effect: Perception and Estimation with a New No-Reference Perceptual Blur
+    Metric.* SPIE 6492.
+    [DOI](https://doi.org/10.1117/12.702790).
+    Earlier work that judges blur by blurring the photo again.
+13. <a id="ref-13"></a>Canny, J. (1986). *A Computational Approach to Edge Detection.*
+    IEEE Transactions on Pattern Analysis and Machine Intelligence, 8(6).
+    [DOI](https://doi.org/10.1109/TPAMI.1986.4767851).
+    Finding an edge where brightness changes fastest.
+14. <a id="ref-14"></a>Pech-Pacheco, J. L., Cristóbal, G., Chamorro-Martínez, J., &
+    Fernández-Valdivia, J. (2000). *Diatom Autofocusing in Brightfield Microscopy: A
+    Comparative Study.* ICPR.
+    [DOI](https://doi.org/10.1109/ICPR.2000.903548).
+    The older sharpness measure, kept as the `sharpness` column in the CSV files. It
+    doesn't affect the score.
+
+Measuring edges in four directions, letting only the cleanest ones count, and the
+cutoffs are Photo Scout's own. The cutoffs were set on hand-labeled photographs
+([LIMITATIONS.md](LIMITATIONS.md) has the results).

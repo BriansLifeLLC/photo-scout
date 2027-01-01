@@ -8,25 +8,16 @@ Two halves have to work, and the second is the one people actually need:
      has ALREADY been scored hides those photographs immediately, with no
      rescore - and renaming it back brings them straight back.
 """
-import contextlib, io, shutil, sqlite3, sys
+import contextlib, io, shutil, sqlite3
 from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("hidden")
 import photo_scout as ps                      # noqa: E402
 import photo_scout_ghost as pg                # noqa: E402
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 print("=== recognizing a hidden path ===")
@@ -71,17 +62,10 @@ shoot(SECRET, 6, 9)
 shoot(SECRET / "even deeper", 4, 8)
 
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
-                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
+ps.Scorer = scorer(lambda n: 5.0 + np.sin(n * 1.7) * .6,
+                   lambda n: 4.9 + np.cos(n * 1.1) * .5)
 
 
-ps.Scorer = FakeScorer
 ps.DEFAULT_OUT_DIR = OUT
 pg.ps.DEFAULT_OUT_DIR = OUT
 
@@ -360,7 +344,7 @@ check("and the log says they came from a cache folder, not a hidden one",
 _FLOORS = ("TOP_PICK_MIN_AESTHETIC_LAION", "STRONG_MIN_AESTHETIC_LAION",
            "TOP_PICK_MIN_AESTHETIC_MUSIQ", "STRONG_MIN_AESTHETIC_MUSIQ")
 _bands, _floors = ps.SHIPPED["VERDICT_BANDS"], [getattr(ps, n) for n in _FLOORS]
-ps.SHIPPED["VERDICT_BANDS"] = [(0.0, "TOP PICK"), (-1.0, "STRONG"), (-2.0, "MAYBE"), (-3.0, "PASS")]
+ps.SHIPPED["VERDICT_BANDS"] = [(0.0, "TOP PICK"), (-1.0, "STRONG"), (-2.0, "MAYBE"), (-3.0, "LOW")]
 for n in _FLOORS:
     setattr(ps, n, None)
 try:
@@ -405,5 +389,4 @@ keeper = next(n for n, dup in now.items() if not dup)
 run4()
 check("and the same when it is hidden instead", list(shown4().values()) == [False], str(shown4()))
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

@@ -7,26 +7,15 @@ machine that has scored a photograph), it also checks the real model still
 gives the scores it gave when the port was verified against Google's own
 TensorFlow release.
 """
-import sys
-from pathlib import Path
 
 import _tools
 _tools.need("torch")
 import numpy as np
 import torch
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish                 # noqa: E402
 import musiq                                     # noqa: E402
 import photo_scout as ps                         # noqa: E402
-
-ok = True
-
-
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 def picture(seed, h, w):
@@ -80,5 +69,4 @@ else:
         got = real.score(picture(seed, h, w))
         check(f"{w}x{h} still scores {want}", abs(got - want) < 1e-3, f"{got:.6f}")
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

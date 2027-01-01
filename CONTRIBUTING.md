@@ -2,7 +2,7 @@
 
 Contributions are welcome: patches, documentation, and bug reports alike.
 
-Field reports are particularly valuable. Photo Scout is exercised by twenty-four
+Field reports are particularly valuable. Photo Scout is exercised by twenty-six
 test suites, but a test library is a model of a real one, and models have edges. RAW
 files from a camera the project has not met, a folder structure nobody anticipated,
 an archive an order of magnitude larger than the ones it was built against — those
@@ -68,6 +68,10 @@ from anywhere — the path is resolved from the file's own location. Scratch fil
 go in a `photo-scout-tests` folder in the system's temp folder (`%TEMP%` on
 Windows, `/tmp` elsewhere), and each suite removes its own when it finishes.
 
+`tests/_shared.py` has what they share: `check()`, a stand-in for the models, and `Bench`, a small
+library to scan and publish to a pretend Ghost. Start a new suite from those, and add to the suite
+that covers the area before making another.
+
 All of them, before opening a pull request, on Windows, macOS or Linux:
 
 ```bash
@@ -98,10 +102,12 @@ images; and say `encoding="utf-8"` when reading or writing text.
 | `_selftest_meta.py` | EXIF dates and times, folder names, search, sorting |
 | `_selftest_strongtop.py` | The `--strong-top` report beside the full one, from a shared database |
 | `_selftest_hidden.py` | `hide_from_photo_scout` folders |
+| `_selftest_groups.py` | Which look-alikes count as near-duplicates |
+| `_selftest_hide.py` | The hide box on a card: the page, the CSV files, publishing, and nothing coming back unasked |
+| `_selftest_ghost_flags.py` | `--all-photos` and `--show-hidden` on Ghost: what a page has with and without them, the warning, and bringing hide choices home |
 | `_selftest_minsize.py` | The size floor, and that resolution never moves a score |
 | `_selftest_musiq.py` | The MUSIQ port: its preprocessing, and the real model's scores when its checkpoint is cached |
-| `_selftest_tags.py` | Tag markup, validation, XSS resistance |
-| `_selftest_tags_browser.py` | The tag UI in a real browser |
+| `_selftest_tags.py` | Tag markup, validation, XSS resistance, and the tag UI in a real browser |
 | `_selftest_ghost.py` | The Ghost publisher against a mock Admin API |
 | `_selftest_ghost_cleanup.py` | `--ghost-cleanup`: the quarantine and restore scripts, run against a pretend Ghost content folder |
 | `_selftest_hearts.py` | The heart service: API, abuse handling, persistence |

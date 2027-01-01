@@ -12,12 +12,8 @@ import shutil
 import sqlite3
 import sys
 import uuid
-from pathlib import Path
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import ROOT, check, finish           # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("hearts")
@@ -35,12 +31,6 @@ importlib.reload(hearts)
 hearts.init_db()
 hearts.app.config["TESTING"] = True
 C = hearts.app.test_client()
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 ADMIN = {"X-Admin-Token": "test-admin-token"}
@@ -271,5 +261,4 @@ check("admin endpoints refuse everything",
 check("but the public endpoints keep working",
       C.get("/api/hearts").status_code == 200)
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

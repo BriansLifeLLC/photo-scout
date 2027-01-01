@@ -6,12 +6,9 @@ and a blurry frame) and checks that walk -> score -> cache -> dedup -> report wo
 import random, re, shutil, sys, sqlite3
 from pathlib import Path
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish         # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("core")
 import photo_scout as ps
@@ -109,12 +106,6 @@ db = sqlite3.connect(out / "scores.sqlite3"); db.row_factory = sqlite3.Row
 rows = db.execute("SELECT * FROM photos").fetchall()
 
 print("\n=== CHECKS ===")
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    suffix = f"  {extra}" if extra else ""
-    print(f"{'PASS' if cond else 'FAIL'}  {label}{suffix}")
 
 check("scored exactly the real images", len(rows) == len(made), f"got {len(rows)}, want {len(made)}")
 check("no errors", all(r["error"] is None for r in rows),
@@ -142,11 +133,11 @@ check("same-name files in other folders NOT merged",
           if r["filename"] == "DSC_0000.JPG" and r["folder"] != "2011-06-28 - Wyoming"))
 
 br = next(r for r in rows if r["filename"] == "DSC_9999.JPG")
-check("blurry frame detected", 0 <= br["sharp_regions"] < ps.BLUR_SHARP_FLOOR,
-      f"sharp={br['sharp_regions']:.3f}")
-check("sharp frames are not",
-      all(r["sharp_regions"] >= ps.BLUR_SHARP_FLOOR for r in rows if r["filename"] != "DSC_9999.JPG"),
-      str(sorted(round(r["sharp_regions"], 3) for r in rows)[:3]))
+check("blurry frame detected", br["edge_width"] > ps.BLUR_STRONG
+      and "looks soft or out of focus" in br["note"], f"{br['edge_width']:.2f}")
+check("and no other frame is",
+      all(r["edge_width"] <= ps.BLUR_SLIGHT for r in rows if r["filename"] != "DSC_9999.JPG"),
+      str(sorted((round(r["edge_width"], 2) for r in rows), reverse=True)[:3]))
 check("blurry frame penalised", "soft or out of focus" in br["note"])
 
 # reports
@@ -183,11 +174,11 @@ check("--folder scopes the walk", "Found 5 images and 0 videos" in buf2.getvalue
 
 # --- direct check of the scoring math, independent of the fake model ---------
 print("\n=== compose() math ===")
-def mk(aes, musiq, subj, tier, sharp=0.5, hi=0.0, lo=0.0):
+def mk(aes, musiq, subj, tier, edge=0.5, hi=0.0, lo=0.0):
     r = ps.PhotoResult(path="x", rel_path="x", folder="f", filename="x.NEF", mtime=0, size=0,
                        laion_raw=aes, musiq_raw=musiq, subject_score=subj,
                        subject_tier=tier, subject_label=ps.PRIMARY_PROMPTS[0][1] if tier == "primary" else ps.SECONDARY_PROMPTS[0][1],
-                       sharp_regions=sharp, clip_hi=hi, clip_lo=lo)
+                       edge_width=edge, clip_hi=hi, clip_lo=lo)
     ps.compose(r)
     return r
 
@@ -206,40 +197,54 @@ check("weights total 1.0",
 check("high scorer is TOP PICK", best.verdict == "TOP PICK", best.verdict)
 
 worst = mk(4.1, 3.6, 12.0, "distractor")
-check("weak image is PASS", worst.verdict == "PASS", f"{worst.composite:.1f}")
+check("weak image is LOW", worst.verdict == "LOW", f"{worst.composite:.1f}")
 
-soft = mk(7.0, 5.4, 92.0, "primary", sharp=0.1)
+soft = mk(7.0, 5.4, 92.0, "primary", edge=1.5)
 check("blur penalty applied", abs((best.composite - soft.composite) - ps.BLUR_PENALTY) < 0.01,
       f"{best.composite:.1f} -> {soft.composite:.1f}")
 check("blur mentioned in note", "out of focus" in soft.note)
 
-slight = mk(7.0, 5.4, 92.0, "primary", sharp=0.26)
-check("just above the floor: the smaller penalty",
-      abs((best.composite - slight.composite) - ps.BLUR_SOFT_PENALTY) < 0.01
-      and slight.note.endswith("may be slightly soft"), slight.note)
-shake = mk(7.0, 5.4, 92.0, "primary", sharp=0.30)
-shake.motion_aniso, shake.exposure_s, shake.focal_35mm = 0.33, 1 / 15, 200.0
-ps.compose(shake)
-check("slow handheld shutter with motion: camera shake, with the settings shown",
-      abs((best.composite - shake.composite) - ps.MOTION_PENALTY) < 0.01
-      and shake.note.endswith("possible camera shake (1/15 s at 200 mm)"), shake.note)
-shake.exposure_s = 4.0
-ps.compose(shake)
-check("a long exposure is taken to be on a tripod: the usual bar applies",
-      shake.composite == best.composite, shake.note)
-shake.exposure_s, shake.motion_aniso = 1 / 4000, 0.9
-ps.compose(shake)
-check("a very fast shutter rules shake out", shake.composite == best.composite, shake.note)
-both = mk(7.0, 5.4, 92.0, "primary", sharp=0.1)
-both.motion_aniso = 0.9
-ps.compose(both)
-check("blur is penalized once, however many rules it could trip",
-      abs((best.composite - both.composite) - ps.BLUR_PENALTY) < 0.01, both.note)
+def blurred(edge, uneven, exposure=None, focal=None):
+    r = mk(7.0, 5.4, 92.0, "primary", edge=edge)
+    r.edge_uneven, r.exposure_s, r.focal_35mm = uneven, exposure, focal
+    ps.compose(r)
+    return r, best.composite - r.composite
+
+
+r, lost = blurred(1.0, 1.1)
+check("a little soft: the smaller penalty",
+      abs(lost - ps.BLUR_SOFT_PENALTY) < 0.01 and r.note.endswith("may be slightly soft"), r.note)
+r, lost = blurred(1.3, 1.6, 1 / 15, 200.0)
+check("edges wider in one direction at a slow shutter: camera shake, with the settings shown",
+      abs(lost - ps.MOTION_PENALTY) < 0.01
+      and r.note.endswith("possible camera shake (1/15 s at 200 mm)"), r.note)
+r, lost = blurred(1.3, 1.6, 1 / 4000, 200.0)
+check("a very fast shutter rules shake out, not blur",
+      r.note.endswith("looks soft or out of focus"), r.note)
+r, lost = blurred(2.4, 1.6, 1 / 15, 200.0)
+check("wide in every direction is out of focus, even if unevenly so",
+      abs(lost - ps.BLUR_PENALTY) < 0.01 and r.note.endswith("looks soft or out of focus"), r.note)
+r, lost = blurred(0.8, 2.0)
+check("crisp edges are never motion, however uneven", lost == 0 and r.note == best.note, r.note)
+for what, args, text in (
+        ("soft", (1.5, 1.1), "looks soft or out of focus"),
+        ("streaked", (1.3, 1.6), "possible motion blur"),
+        ("a little soft", (1.0, 1.1), "may be slightly soft")):
+    r, lost = blurred(*args, 20.0, 16.0)
+    check(f"a long exposure that is {what} is noted but loses nothing",
+          lost == 0 and r.note.endswith(f"{text} (20 s exposure)")
+          and ps.split_note(r.note)[1] == f"{text} (20 s exposure)", r.note)
+r, lost = blurred(1.5, 1.1, 0.9, 16.0)
+check("just under a second still counts", abs(lost - ps.BLUR_PENALTY) < 0.01, r.note)
+r = mk(7.0, 5.4, 92.0, "primary", hi=0.30)
+r.exposure_s = 20.0
+ps.compose(r)
+check("a long exposure still loses points for blown highlights",
+      best.composite - r.composite > 5 and r.note.endswith("highlights are blown"), r.note)
 
 blown = mk(7.0, 5.4, 92.0, "primary", hi=0.30)
-for label, sharp in (("not yet measured", None), ("no edges to judge", ps.SHARP_UNJUDGED)):
-    check(f"sharpness {label}: never called soft",
-          mk(7.0, 5.4, 92.0, "primary", sharp=sharp).composite == best.composite)
+check("no edges to judge: never called soft",
+      mk(7.0, 5.4, 92.0, "primary", edge=None).composite == best.composite)
 check("highlight clipping penalised", blown.composite < best.composite)
 check("clipping mentioned", "highlights are blown" in blown.note)
 
@@ -251,6 +256,18 @@ check("and the note names the subject it matched",
       sec.note.split(ps.NOTE_SEP)[1].lower() == ps.SECONDARY_PROMPTS[0][1].lower(),
       sec.note)
 
+print("\n--- a weak subject match is not named")
+_named = ps.PRIMARY_PROMPTS[0][1].lower()
+at, under = (mk(7.0, 5.4, s, "primary") for s in (ps.SUBJECT_LABEL_MIN, ps.SUBJECT_LABEL_MIN - 0.1))
+check("at the cutoff the subject is named", _named in at.note.lower(), at.note)
+check("just under it, the card says so instead",
+      under.note.split(ps.NOTE_SEP)[1] == "No clear subject", under.note)
+check("and the score only moves by the subject's own share",
+      abs((at.composite - under.composite) - 0.1 * ps.WEIGHT_SUBJECT_CLIP) < 1e-6)
+_labels = [l for table in (ps.PRIMARY_PROMPTS, ps.SECONDARY_PROMPTS, ps.DISTRACTOR_PROMPTS)
+           for _, l in table]
+check("every subject has its own label", len(_labels) == len(set(_labels)))
+
 print("\n--- the feedback line is short and uniform")
 for res in (best, worst, soft, blown, sec):
     parts = res.note.split(ps.NOTE_SEP)
@@ -261,10 +278,10 @@ for res in (best, worst, soft, blown, sec):
           and (len(parts) == 2 or parts[2] in ps.DEFECT_TEXTS))
 check("nothing the card already shows is repeated",
       not any(g in res.note for res in (best, worst, soft, blown, sec)
-              for g in ("TOP PICK", "PASS", "/100", "execution", "squarely")))
+              for g in ("TOP PICK", "LOW", "/100", "execution", "squarely")))
 
 check("scores clamp at 100", mk(12.0, 9.0, 100.0, "primary").composite <= 100.0)
-check("scores clamp at 0", mk(0.0, 0.0, 0.0, "distractor", sharp=0.0).composite >= 0.0)
+check("scores clamp at 0", mk(0.0, 0.0, 0.0, "distractor", edge=1.5).composite >= 0.0)
 _laion = (6.5 - ps.AESTHETIC_RANGE_LAION[0]) / (ps.AESTHETIC_RANGE_LAION[1] - ps.AESTHETIC_RANGE_LAION[0]) * 100
 check("without MUSIQ, LAION carries the aesthetic share",
       abs(mk(6.5, None, 80.0, "primary").composite
@@ -289,7 +306,7 @@ def floors(laion_top, laion_strong, musiq_top, musiq_strong):
 
 floors(5.4, 5.0, 5.25, 4.9)
 # Bands low enough that the composite alone would make all of these TOP PICK.
-ps.VERDICT_BANDS = [(1.0, "TOP PICK"), (0.5, "STRONG"), (0.2, "MAYBE"), (0.0, "PASS")]
+ps.VERDICT_BANDS = [(1.0, "TOP PICK"), (0.5, "STRONG"), (0.2, "MAYBE"), (0.0, "LOW")]
 above, between, below = mk(5.5, 4.5, 90.0, "primary"), mk(5.2, 4.5, 90.0, "primary"), \
     mk(4.8, 4.5, 90.0, "primary")
 check("LAION above both its floors: the composite decides", above.verdict == "TOP PICK", above.verdict)
@@ -310,7 +327,7 @@ check("MUSIQ's floors set to None: LAION decides alone", r.verdict == "MAYBE", r
 floors(None, None, None, None)
 off = mk(4.8, 4.5, 90.0, "primary")
 check("all None switches the floors off", off.verdict == "TOP PICK", off.verdict)
-ps.VERDICT_BANDS = [(99.0, "TOP PICK"), (98.0, "STRONG"), (0.0, "MAYBE"), (-1.0, "PASS")]
+ps.VERDICT_BANDS = [(99.0, "TOP PICK"), (98.0, "STRONG"), (0.0, "MAYBE"), (-1.0, "LOW")]
 floors(5.4, 5.0, 5.25, 4.9)
 low = mk(4.8, 4.5, 90.0, "primary")
 check("a floor never raises a verdict", low.verdict == "MAYBE", low.verdict)
@@ -474,7 +491,7 @@ ps.Scorer = BrokenScorer
 raw = io.BytesIO()
 screen = io.TextIOWrapper(raw, encoding="cp1252", write_through=True)
 with contextlib.redirect_stdout(screen):
-    rc = ps.main(["--root", str(LLIB / NAME), "--out", str(LOUT)])
+    rc = ps.main(["--root", str(LLIB), "--folder", NAME, "--out", str(LOUT)])
 shown = raw.getvalue().decode("cp1252")
 saved = logs()[-1].read_text(encoding="utf-8") if logs() else ""
 check("a name the output cannot show does not stop the run",
@@ -521,39 +538,59 @@ check("a log that cannot be written does not stop the run",
       rc == 0 and "No log file for this run" in buf.getvalue(), buf.getvalue()[:300])
 ps.Scorer = FakeScorer
 
-print("\n=== the sharpness check: the sharpest parts of the frame decide ===")
-sharpest = lambda im: ps.sharpness_map(im)[0]          # noqa: E731
-tex = synth(7, size=(1024, 683))
-floor = ps.BLUR_SHARP_FLOOR
-v = sharpest(tex)
-check("a sharp frame reads sharp", v >= floor, f"{v:.3f}")
-v = sharpest(tex.filter(ImageFilter.GaussianBlur(4)))
-check("the same frame defocused reads soft", v < floor, f"{v:.3f}")
+print("\n=== the blur check: how wide the cleanest edges are ===")
+def faults(im, **kw):
+    """The blur note an image earns, from measurement to wording."""
+    edge, uneven = ps.edge_widths(im)
+    return ps.defects(edge, 0.0, 0.0, uneven, **kw)
+
+
+SOFT = ["looks soft or out of focus"]
+def scene(seed, size=(1600, 1067)):
+    """Overlapping shapes: crisp edges in every direction, as a photograph has."""
+    rng = np.random.default_rng(seed)
+    img = Image.new("RGB", (size[0] * 2, size[1] * 2), (120, 140, 160))
+    draw = ImageDraw.Draw(img)
+    for _ in range(160):
+        x, y = rng.integers(0, img.width), rng.integers(0, img.height)
+        w, h = rng.integers(60, 500, 2)
+        shape = draw.ellipse if rng.random() < 0.5 else draw.rectangle
+        shape((x, y, x + w, y + h), fill=tuple(int(v) for v in rng.integers(20, 235, 3)))
+    return img.resize(size, Image.LANCZOS)
+
+
+tex = scene(7)
+check("a sharp frame earns no blur note", faults(tex) == [], ps.edge_widths(tex))
+check("the same frame defocused does", faults(tex.filter(ImageFilter.GaussianBlur(4))) == SOFT)
 bokeh = tex.filter(ImageFilter.GaussianBlur(6))
-bokeh.paste(tex.crop((420, 260, 620, 420)), (420, 260))
-v = sharpest(bokeh)
-check("a sharp subject against a soft background reads sharp", v >= floor, f"{v:.3f}")
-sky = np.zeros((683, 1024, 3), np.float32)
-sky[:] = np.linspace(200, 120, 683)[:, None, None]
-sky[560:] = np.asarray(tex, dtype=np.float32)[560:]
-v = sharpest(Image.fromarray(sky.astype(np.uint8)))
-check("a clean sky above a sharp horizon reads sharp", v >= floor, f"{v:.3f}")
-v = sharpest(tex.point(lambda x: x // 2))
-check("a dark exposure of a sharp frame still reads sharp", v >= floor, f"{v:.3f}")
-check("so dark that almost nothing has edges: not judged",
-      sharpest(tex.point(lambda x: x // 3)) is None)
-flat = Image.new("RGB", (1024, 683), (90, 130, 200))
+bokeh.paste(tex.crop((600, 400, 1000, 700)), (600, 400))
+check("a sharp subject against a soft background does not", faults(bokeh) == [],
+      ps.edge_widths(bokeh))
+dim = tex.point(lambda x: x // 4)
+check("nor does a dark exposure of a sharp frame", faults(dim) == [], ps.edge_widths(dim))
+dim = tex.filter(ImageFilter.GaussianBlur(4)).point(lambda x: x // 2)
+check("a dark defocused one does", faults(dim) == SOFT, ps.edge_widths(dim))
+flat = Image.new("RGB", (1600, 1067), (90, 130, 200))
 check("a frame with no edges has nothing to judge",
-      sharpest(flat) is None and ps.measure_sharp_map(flat)[0] == ps.SHARP_UNJUDGED)
-big = tex.resize((3000, 2000), Image.LANCZOS)
+      ps.edge_widths(flat) == (None, None) and faults(flat) == [])
+check("nor has a tiny one", ps.edge_widths(tex.crop((0, 0, 20, 20))) == (None, None))
+big = tex.resize((4000, 2667), Image.LANCZOS)
 check("measured on the same canvas whatever the file's size",
-      abs(sharpest(ps.detail_canvas(big)) - sharpest(ps.detail_canvas(tex))) < 0.05)
-spot = np.full((683, 1024, 3), (90, 130, 200), np.uint8)
-spot[300:350, 500:560] = np.asarray(tex)[300:350, 500:560]
-check("a frame with only a speck of detail is not judged",
-      sharpest(Image.fromarray(spot)) is None)
-_, m = ps.sharpness_map(tex)
-check("a sharp frame shows no motion", m < ps.MOTION_MIN, f"{m:.3f}")
+      abs(ps.edge_widths(big)[0] - ps.edge_widths(tex)[0]) < 0.1)
+
+hills = np.zeros((1067, 1600), np.float32)
+ridge = 650 + 90 * np.sin(np.arange(1600) / 140) + 40 * np.sin(np.arange(1600) / 36)
+hills[:] = np.linspace(170, 110, 1067)[:, None]
+hills[np.arange(1067)[:, None] > ridge] = 12
+hills = Image.fromarray(hills.astype(np.uint8)).convert("RGB").filter(ImageFilter.GaussianBlur(0.4))
+check("a crisp silhouette under an empty sky earns no blur note", faults(hills) == [],
+      ps.edge_widths(hills))
+check("but one out of focus does", faults(hills.filter(ImageFilter.GaussianBlur(2))) == SOFT)
+widths = [ps.edge_widths(hills.filter(ImageFilter.GaussianBlur(q)))[0] for q in (1, 2, 3)]
+check("edge width comes out in pixels, about the blur that was applied",
+      all(abs(w - q) < 0.5 for w, q in zip(widths, (1, 2, 3))), [round(w, 2) for w in widths])
+
+
 def streak(img, axis, n=25):
     """Straight-line motion blur: the mean of n shifted copies along one axis."""
     a = np.asarray(img, np.float32)
@@ -562,14 +599,93 @@ def streak(img, axis, n=25):
     p = np.pad(a, pad, mode="edge")
     out = sum(np.take(p, range(i, i + a.shape[axis]), axis=axis) for i in range(n)) / n
     return Image.fromarray(np.round(out).astype(np.uint8))
+
+
 for name, axis in (("sideways", 1), ("vertical", 0)):
     moved = streak(tex, axis)
-    v, m = ps.sharpness_map(moved)
-    check(f"{name} motion blur slips past the floor but reads as motion",
-          v >= floor and m >= ps.MOTION_MIN
-          and ps.defects(v, 0.0, 0.0, motion=m) == ["possible motion blur"], f"{v:.3f} / {m:.3f}")
-check("the slightly-soft band ends at 0.28",
-      ps.defects(0.279, 0.0, 0.0) == ["may be slightly soft"] and ps.defects(0.281, 0.0, 0.0) == [])
+    check(f"{name} motion blur is named for what it is",
+          faults(moved) == ["possible motion blur"], ps.edge_widths(moved))
+steps, ps.EDGE_MIN_STEPS = ps.EDGE_MIN_STEPS, ps.EDGE_MIN_STEPS[:1]
+strong_only = ps.edge_widths(faint := streak(tex, 1).point(lambda x: 100 + x // 8))
+ps.EDGE_MIN_STEPS = steps
+check("where a streak leaves only faint edges, those are measured",
+      strong_only[1] == 1.0 and faults(faint) == ["possible motion blur"],
+      (strong_only, ps.edge_widths(faint)))
+
+print("\n=== a RAW file whose built-in preview is too small to judge blur ===")
+
+
+class FakeRaw:
+    """Stands in for rawpy: a preview, and the sensor data behind it."""
+    def __init__(self, preview, sensor):
+        self.preview, self.sensor, self.decodes = preview, sensor, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def extract_thumb(self):
+        b = io.BytesIO()
+        self.preview.save(b, "JPEG", quality=95)
+        return types.SimpleNamespace(format="jpeg", data=b.getvalue())
+
+    def postprocess(self, **kw):
+        self.decodes += 1
+        if self.sensor is None:
+            raise FakeRawError("unsupported")
+        return np.asarray(self.sensor)
+
+
+class FakeRawError(Exception):
+    pass
+
+
+def with_raw(raw):
+    fake = types.SimpleNamespace(
+        imread=lambda p: raw, ThumbFormat=types.SimpleNamespace(JPEG="jpeg", BITMAP="bitmap"),
+        LibRawError=FakeRawError, LibRawNoThumbnailError=FakeRawError,
+        LibRawUnsupportedThumbnailError=FakeRawError)
+    real = sys.modules.get("rawpy")
+    sys.modules["rawpy"] = fake
+    try:
+        return ps.load_image(Path("x.dng"), ps.PREVIEW_SIZE)
+    finally:
+        if real is None:
+            del sys.modules["rawpy"]
+        else:
+            sys.modules["rawpy"] = real
+
+
+mushy = tex.filter(ImageFilter.GaussianBlur(3))
+sensor = tex.resize((2048, 1366), Image.LANCZOS)
+mushy = mushy.resize((1024, 683), Image.LANCZOS)
+small = FakeRaw(mushy, sensor)
+img = with_raw(small)
+check("the preview is still the picture that is scored and shown",
+      img.size == (1024, 683) and small.decodes == 1, (img.size, small.decodes))
+
+
+class PlainScorer:
+    def score(self, img, detail=None):
+        return {"laion_raw": 6.0, "musiq_raw": 5.0, "subject_score": 90.0,
+                "subject_label": ps.PRIMARY_PROMPTS[0][1], "subject_tier": "primary"}
+
+
+def raw_note(im):
+    res = ps.PhotoResult(path="x.dng", rel_path="x.dng", folder="f", filename="x.dng", mtime=0, size=0)
+    ps._score_one(im, res, PlainScorer(), SCRATCH, False, False)
+    return res.note
+
+
+check("but blur is judged on the sensor data", "soft" not in raw_note(img), raw_note(img))
+broken = with_raw(FakeRaw(mushy, None))
+check("if that cannot be decoded, the preview is judged instead",
+      raw_note(broken).endswith("looks soft or out of focus"), raw_note(broken))
+large = FakeRaw(sensor, sensor)
+check("a full-size preview needs no decoding",
+      with_raw(large).info["psc_blur"] is None and large.decodes == 0)
 
 print("\n=== motion and camera settings, from the file to the report ===")
 MLIB, MOUT = SCRATCH / "ps_motion_lib", SCRATCH / "ps_motion_out"
@@ -590,9 +706,9 @@ def shot(name, img, exposure=None, focal=None):
 
 moved = streak(tex, 1)
 shot("SHAKE.JPG", moved, 1 / 15, 200)
-shot("STREAK.JPG", streak(synth(8, size=(1024, 683)), 0))
-shot("STILL.JPG", synth(9, size=(1024, 683)), 1 / 500, 50)
-shot("NOFOCAL.JPG", synth(10, size=(1024, 683)), 1 / 60)
+shot("STREAK.JPG", streak(scene(8), 0))
+shot("STILL.JPG", scene(9), 1 / 500, 50)
+shot("NOFOCAL.JPG", scene(10), 1 / 60)
 
 
 class FixedScorer:
@@ -627,10 +743,15 @@ check("either one missing is stored as missing",
       got["STREAK.JPG"]["exposure_s"] is None and got["STREAK.JPG"]["focal_35mm"] is None
       and abs(got["NOFOCAL.JPG"]["exposure_s"] - 1 / 60) < 1e-4
       and got["NOFOCAL.JPG"]["focal_35mm"] is None)
-check("the motion measure is stored, high for motion and low without",
-      r["motion_aniso"] >= ps.MOTION_MIN and got["STREAK.JPG"]["motion_aniso"] >= ps.MOTION_MIN
-      and 0 <= got["STILL.JPG"]["motion_aniso"] < ps.MOTION_MIN,
-      {k: round(v["motion_aniso"], 3) for k, v in got.items()})
+direct = ps.edge_widths(Image.open(MLIB / "a" / "SHAKE.JPG").convert("RGB"))
+check("blur is measured at full BLUR_SIZE, and both numbers reach the database",
+      abs(r["edge_width"] - direct[0]) < 1e-6 and abs(r["edge_uneven"] - direct[1]) < 1e-6,
+      (direct, r["edge_width"], r["edge_uneven"]))
+check("the edge measures are stored, uneven for motion and not without",
+      all(got[n]["edge_width"] > ps.BLUR_SLIGHT and got[n]["edge_uneven"] > ps.MOTION_UNEVEN
+          for n in ("SHAKE.JPG", "STREAK.JPG"))
+      and 0 < got["STILL.JPG"]["edge_width"] < ps.BLUR_SLIGHT,
+      {k: (v["edge_width"], v["edge_uneven"]) for k, v in got.items()})
 report = (MOUT / "report.html").read_text(encoding="utf-8")
 check("so the card names camera shake, with the settings",
       r["note"].endswith("possible camera shake (1/15 s at 200 mm)")
@@ -651,5 +772,4 @@ check("--no-musiq: never loaded, and nothing stored for it",
 check("LAION carries its share of the score", abs(r["composite"] - want) < 0.05,
       f"{r['composite']:.2f}, expected {want:.2f}")
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

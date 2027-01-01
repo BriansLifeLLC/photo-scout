@@ -65,8 +65,11 @@ to Ghost beyond Ghost's own, or reveals its keys is in scope.
 - write outside the bucket folder named by `--s3-upload`;
 - upload content the operator did not intend to publish;
 - delete or erase, through `--s3-delete`, anything outside the gallery's own folder
-  and the `--s3-check` folder, anything the published gallery shows, or anything at
-  all without the operator's yes.
+  and the `--s3-check` folder, anything the published gallery or another page shows, or
+  anything at all without the operator's yes.
+
+**Replacing pages (`photo_scout_galleries.py`).** Anything that makes the publisher replace a
+page Photo Scout did not make, or replace a gallery without the operator's yes, is in scope.
 
 **The Ghost cleanup (`photo_scout_ghost_cleanup.py`).** It writes a script run
 on the server, sometimes with `sudo`. Anything that makes that script move or change a file

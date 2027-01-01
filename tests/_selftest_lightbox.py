@@ -3,15 +3,11 @@ Lightbox verification: previews are actually rendered at the right size, the
 report wires each card to its own preview, and the overlay's markup/handlers are
 all present and mutually consistent. Also confirms the localhost helper is gone.
 """
-import re, shutil, sys
-from pathlib import Path
+import re, shutil
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import ROOT, check, finish, scorer   # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("lightbox")
 import photo_scout as ps
@@ -35,20 +31,8 @@ for i in range(5):
 Image.fromarray(rng.integers(0, 255, (600, 900, 3), dtype=np.uint8)).save(
     T / "2011 Wyoming" / "SMALL.JPG", "JPEG", quality=90)
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": 5.0 + self.n * 0.15, "musiq_raw": 5.0,
-                "subject_score": 90.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
-ps.Scorer = FakeScorer
+ps.Scorer = scorer(lambda n: 5.0 + n * 0.15, 5.0, subject=90.0)
 
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 ps.main(["--root", str(T)])
 out = OUTDIR
@@ -120,5 +104,4 @@ ps.main(["--root", str(T), "--no-previews"])
 check("no previews directory created", not (OUTDIR / "previews").exists())
 check("run still succeeds", (OUTDIR / "report.html").exists())
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

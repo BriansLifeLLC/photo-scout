@@ -10,25 +10,14 @@ lightbox must never walk out of the folder you opened.
 import json
 import re
 import shutil
-import sys
-from pathlib import Path
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish                 # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("folders")
 
 import photo_scout as ps                     # noqa: E402
 import photo_scout_ghost as pg               # noqa: E402
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 # ---------------------------------------------------------------------------
@@ -236,7 +225,7 @@ page_html = pg.build_gallery_html(items)
     "<body style='margin:0;background:#000'>" + page_html, encoding="utf-8")
 
 
-sync_playwright = _tools.browser(ok)
+sync_playwright = _tools.browser()
 with sync_playwright() as pw:
     br = pw.chromium.launch()
     errors = []
@@ -769,6 +758,26 @@ with sync_playwright() as pw:
     L.click(".psc-back"); L.wait_for_timeout(300)
     check("the back button agrees with Back", lvis(".psc-fold") == 5 and q_() == "", q_())
 
+    print("\n--- the folder name on a card ---")
+    L.goto(base + "?ref=news"); L.wait_for_timeout(400)
+    L.click(".psc-vall"); L.wait_for_timeout(300)
+    L.fill(".psc-q", "faithful"); L.wait_for_timeout(300)
+    L.click('.psc-bar button[data-band="STRONG"]'); L.wait_for_timeout(100)
+    L.click('.psc-bar button[data-band="all"]'); L.wait_for_timeout(100)
+    L.locator(".psc-card:not(.psc-hidden) .psc-meta").first.click(); L.wait_for_timeout(300)
+    check("it opens the whole folder, with the search cleared",
+          L.inner_text(".psc-crumb h3") == "Wyoming and Tetons" and
+          lvis(".psc-card") == 6 and L.input_value(".psc-q") == "", str(lvis(".psc-card")))
+    check("and the address follows, keeping what it came with",
+          "folder=wyoming-and-tetons" in q_() and "ref=news" in q_(), q_())
+    was = L.evaluate("history.length")
+    L.locator(".psc-card .psc-meta >> visible=true").first.click(); L.wait_for_timeout(200)
+    check("from inside the folder it adds nothing to the history",
+          L.evaluate("history.length") == was)
+    L.go_back(); L.wait_for_timeout(300)
+    check("Back goes to the folders", lvis(".psc-fold") == 5, q_())
+    L.click(".psc-views button[data-view='folders']"); L.wait_for_timeout(200)
+
     print("\n--- links that lead nowhere ---")
     for bad, what in (("?photo=deadbeefdeadbeef", "a photograph since hidden"),
                       ("?folder=a-folder-since-renamed", "a folder since renamed"),
@@ -820,5 +829,4 @@ with sync_playwright() as pw:
     check("no page errors anywhere", not errors, "; ".join(errors[:3]))
     br.close()
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

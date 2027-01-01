@@ -1,0 +1,151 @@
+% References for Photo Scout: the models, datasets and published methods it uses,
+% and the models that were tested and left out.
+% The same list, in the same order, is in section 16 of README.md.
+
+% --- Models and their training data ---
+
+@misc{schuhmann2022laionaesthetics,
+  title        = {{LAION-Aesthetics}},
+  author       = {Schuhmann, Christoph},
+  year         = {2022},
+  month        = aug,
+  howpublished = {LAION blog},
+  url          = {https://laion.ai/blog/laion-aesthetics/},
+  note         = {Code and weights: https://github.com/christophschuhmann/improved-aesthetic-predictor}
+}
+
+@inproceedings{radford2021clip,
+  title     = {Learning Transferable Visual Models From Natural Language Supervision},
+  author    = {Radford, Alec and Kim, Jong Wook and Hallacy, Chris and Ramesh, Aditya and Goh, Gabriel and Agarwal, Sandhini and Sastry, Girish and Askell, Amanda and Mishkin, Pamela and Clark, Jack and Krueger, Gretchen and Sutskever, Ilya},
+  booktitle = {Proceedings of the 38th International Conference on Machine Learning (ICML)},
+  series    = {Proceedings of Machine Learning Research},
+  volume    = {139},
+  pages     = {8748--8763},
+  year      = {2021},
+  publisher = {PMLR},
+  url       = {https://proceedings.mlr.press/v139/radford21a.html}
+}
+
+@inproceedings{ke2021musiq,
+  title     = {{MUSIQ}: Multi-Scale Image Quality Transformer},
+  author    = {Ke, Junjie and Wang, Qifei and Wang, Yilin and Milanfar, Peyman and Yang, Feng},
+  booktitle = {Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)},
+  pages     = {5148--5157},
+  year      = {2021},
+  doi       = {10.1109/ICCV48922.2021.00510}
+}
+
+@inproceedings{murray2012ava,
+  title     = {{AVA}: A Large-Scale Database for Aesthetic Visual Analysis},
+  author    = {Murray, Naila and Marchesotti, Luca and Perronnin, Florent},
+  booktitle = {IEEE Conference on Computer Vision and Pattern Recognition (CVPR)},
+  pages     = {2408--2415},
+  year      = {2012},
+  doi       = {10.1109/CVPR.2012.6247954}
+}
+
+% --- Methods in the checks ---
+
+@article{zhuo2011defocus,
+  title   = {Defocus Map Estimation from a Single Image},
+  author  = {Zhuo, Shaojie and Sim, Terence},
+  journal = {Pattern Recognition},
+  volume  = {44},
+  number  = {9},
+  pages   = {1852--1858},
+  year    = {2011},
+  doi     = {10.1016/j.patcog.2011.03.009}
+}
+
+@misc{krawetz2013dhash,
+  title        = {Kind of Like That},
+  author       = {Krawetz, Neal},
+  year         = {2013},
+  howpublished = {The Hacker Factor Blog},
+  url          = {https://www.hackerfactor.com/blog/index.php?/archives/529-Kind-of-Like-That.html}
+}
+
+% --- Models tested and left out ---
+
+@article{talebi2018nima,
+  title   = {{NIMA}: Neural Image Assessment},
+  author  = {Talebi, Hossein and Milanfar, Peyman},
+  journal = {IEEE Transactions on Image Processing},
+  volume  = {27},
+  number  = {8},
+  pages   = {3998--4011},
+  year    = {2018},
+  doi     = {10.1109/TIP.2018.2831899}
+}
+
+@article{hosu2020koniq,
+  title   = {{KonIQ-10k}: An Ecologically Valid Database for Deep Learning of Blind Image Quality Assessment},
+  author  = {Hosu, Vlad and Lin, Hanhe and Szir{\'a}nyi, Tam{\'a}s and Saupe, Dietmar},
+  journal = {IEEE Transactions on Image Processing},
+  volume  = {29},
+  pages   = {4041--4056},
+  year    = {2020},
+  doi     = {10.1109/TIP.2020.2967829}
+}
+
+@inproceedings{su2020hyperiqa,
+  title     = {Blindly Assess Image Quality in the Wild Guided by a Self-Adaptive Hyper Network},
+  author    = {Su, Shaolin and Yan, Qingsen and Zhu, Yu and Zhang, Cheng and Ge, Xin and Sun, Jinqiu and Zhang, Yanning},
+  booktitle = {Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+  pages     = {3664--3673},
+  year      = {2020},
+  doi       = {10.1109/CVPR42600.2020.00372}
+}
+
+@inproceedings{zhang2023liqe,
+  title     = {Blind Image Quality Assessment via Vision-Language Correspondence: A Multitask Learning Perspective},
+  author    = {Zhang, Weixia and Zhai, Guangtao and Wei, Ying and Yang, Xiaokang and Ma, Kede},
+  booktitle = {Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+  pages     = {14071--14081},
+  year      = {2023},
+  url       = {https://openaccess.thecvf.com/content/CVPR2023/html/Zhang_Blind_Image_Quality_Assessment_via_Vision-Language_Correspondence_A_Multitask_Learning_CVPR_2023_paper.html}
+}
+
+% --- Background to the sharpness check ---
+
+@inproceedings{marziliano2002blur,
+  title     = {A No-Reference Perceptual Blur Metric},
+  author    = {Marziliano, Pina and Dufaux, Fr{\'e}d{\'e}ric and Winkler, Stefan and Ebrahimi, Touradj},
+  booktitle = {Proceedings of the International Conference on Image Processing (ICIP)},
+  volume    = {3},
+  pages     = {57--60},
+  year      = {2002},
+  doi       = {10.1109/ICIP.2002.1038902}
+}
+
+@inproceedings{crete2007blur,
+  title     = {The Blur Effect: Perception and Estimation with a New No-Reference Perceptual Blur Metric},
+  author    = {Cr{\'e}t{\'e}, Fr{\'e}d{\'e}rique and Dolmi{\`e}re, Thierry and Ladret, Patricia and Nicolas, Marina},
+  booktitle = {Human Vision and Electronic Imaging XII},
+  series    = {Proceedings of SPIE},
+  volume    = {6492},
+  pages     = {64920I},
+  year      = {2007},
+  doi       = {10.1117/12.702790}
+}
+
+@article{canny1986edge,
+  title   = {A Computational Approach to Edge Detection},
+  author  = {Canny, John},
+  journal = {IEEE Transactions on Pattern Analysis and Machine Intelligence},
+  volume  = {PAMI-8},
+  number  = {6},
+  pages   = {679--698},
+  year    = {1986},
+  doi     = {10.1109/TPAMI.1986.4767851}
+}
+
+@inproceedings{pechpacheco2000diatom,
+  title     = {Diatom Autofocusing in Brightfield Microscopy: A Comparative Study},
+  author    = {Pech-Pacheco, Jos{\'e} Luis and Crist{\'o}bal, Gabriel and Chamorro-Mart{\'i}nez, Jes{\'u}s and Fern{\'a}ndez-Valdivia, Joaqu{\'i}n},
+  booktitle = {Proceedings of the 15th International Conference on Pattern Recognition (ICPR)},
+  volume    = {3},
+  pages     = {314--317},
+  year      = {2000},
+  doi       = {10.1109/ICPR.2000.903548}
+}

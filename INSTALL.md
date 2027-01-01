@@ -322,7 +322,8 @@ xdg-open _photo_scout/report.html
 
 The first run downloads the models, about 2 GB, and keeps them. After that, scoring
 works offline. Your photographs are only ever read; everything is written to
-`_photo_scout` beside the script.
+`_photo_scout` beside the script. That folder remembers your library, so later runs don't
+need `--root`.
 
 If the results look reasonable, score the whole library by leaving off `--folder`
 and `--limit`. Ctrl+C stops it, and the same command resumes.

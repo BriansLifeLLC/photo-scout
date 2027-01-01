@@ -5,25 +5,15 @@ Builds real JPEGs carrying real EXIF DateTimeOriginal tags, runs the pipeline,
 then drives the report in a browser to check the sort actually reorders and the
 search actually matches on dates and ratings.
 """
-import contextlib, io, re, shutil, sqlite3, sys
-from pathlib import Path
+import contextlib, io, re, shutil, sqlite3
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("meta")
 import photo_scout as ps
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 print("=== date formatting ===")
@@ -136,15 +126,8 @@ for folder, day in DATES.items():
 # one photo with no EXIF at all, to prove undated items are handled
 Image.new("RGB", (900, 600), (90, 90, 90)).save(LIB / "2010-03-12 - Arches" / "NODATE.JPG", "JPEG")
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
-                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
-ps.Scorer = FakeScorer
+ps.Scorer = scorer(lambda n: 5.0 + np.sin(n * 1.7) * .6,
+                   lambda n: 4.9 + np.cos(n * 1.1) * .5)
 ps.DEFAULT_OUT_DIR = OUT
 with contextlib.redirect_stdout(io.StringIO()):
     ps.main(["--root", str(LIB)])
@@ -170,8 +153,8 @@ check("the undated file is stored as NULL, not guessed",
 h = (OUT / "report.html").read_text(encoding="utf-8")
 print("\n=== the card ===")
 check("folder appears on the card, with its date stripped",
-      re.search(r'<div class="folder"[^>]*>Wyoming</div>', h) is not None,
-      str(re.findall(r'<div class="folder".{0,60}', h)[:2]))
+      re.search(r'<button type="button" class="folder"[^>]*>Wyoming</button>', h) is not None,
+      str(re.findall(r'class="folder".{0,60}', h)[:2]))
 check("the date is on the line below the folder, not beside it",
       re.search(r'<div class="specs"><span>June 28, 2011</span>', h) is not None,
       str(re.findall(r'<div class="specs">.{0,70}', h)[:2]))
@@ -244,19 +227,18 @@ check("a fault with its evidence in brackets comes off whole",
 check("the defect rules and their wordings stay in step",
       set(ps.DEFECT_TEXTS) == {t for t, _, _ in ps.DEFECT_RULES})
 check("a soft frame trips exactly one flag",
-      ps.defects(0.1, 0.0, 0.0) == ["looks soft or out of focus"])
+      ps.defects(1.5, 0.0, 0.0) == ["looks soft or out of focus"])
 check("a clean frame trips none", ps.defects(0.5, 0.0, 0.0) == [])
-check("just above the floor reads slightly soft",
-      ps.defects(0.26, 0.0, 0.0) == ["may be slightly soft"])
+check("a slightly soft frame, too", ps.defects(1.0, 0.0, 0.0) == ["may be slightly soft"])
 check("motion without camera settings",
-      ps.defects(0.30, 0.0, 0.0, motion=0.45) == ["possible motion blur"])
+      ps.defects(1.3, 0.0, 0.0, 1.6) == ["possible motion blur"])
 check("motion with camera settings",
-      ps.defects(0.30, 0.0, 0.0, motion=0.33, exposure_s=1 / 15, focal_35mm=200)
+      ps.defects(1.3, 0.0, 0.0, 1.6, exposure_s=1 / 15, focal_35mm=200)
       == ["possible camera shake"])
-check("a clearly sharp frame is never called moving",
-      ps.defects(0.45, 0.0, 0.0, motion=0.9) == [])
-check("nor does one not yet measured, or with no edges to judge",
-      ps.defects(None, 0.0, 0.0) == [] and ps.defects(ps.SHARP_UNJUDGED, 0.0, 0.0) == [])
+check("a long exposure is motion, not shake",
+      ps.defects(1.3, 0.0, 0.0, 1.6, exposure_s=20.0, focal_35mm=16)
+      == ["possible motion blur"])
+check("a frame with no edges to judge is never flagged", ps.defects(None, 0.0, 0.0, None) == [])
 flagged = [n for n in notes if any(n.endswith(" \u00b7 " + d) for d in ps.DEFECT_TEXTS)]
 if flagged:
     check("a flagged photograph is marked up for highlighting",
@@ -283,7 +265,7 @@ for opt in ("score-desc", "date-asc", "name-asc", "folder-asc"):
     check(f"sort option {opt}", f'value="{opt}"' in h)
 
 print("\n=== in a browser ===")
-sync_playwright = _tools.browser(ok)
+sync_playwright = _tools.browser()
 with sync_playwright() as pw:
     # has_touch makes Chromium report pointer:coarse, which is what the 16px
     # form-field rule keys off - the rule that stops iOS zooming on focus.
@@ -627,5 +609,4 @@ with sync_playwright() as pw:
           P.evaluate("() => document.querySelectorAll('.tag').length") > 0)
     b.close()
 
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

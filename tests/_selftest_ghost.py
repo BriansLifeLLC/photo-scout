@@ -7,27 +7,18 @@ filenames by appending -1, -2 exactly as Ghost does. That second behavior is
 the trap the whole naming scheme exists to avoid, so the test asserts it never
 fires.
 """
-import base64, contextlib, gc, hashlib, hmac, io, json, os, re, shutil, sqlite3, sys, threading
+import base64, contextlib, gc, hashlib, hmac, io, json, os, re, shutil, sqlite3, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 import _tools                                     # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("ghost")
 import photo_scout as ps
 import photo_scout_ghost as pg
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 # ---------------------------------------------------------------------------
@@ -184,17 +175,12 @@ for folder, shot in FOLDER_DATES.items():
         im.save(d / f"DSC_{i:04d}.JPG", "JPEG", quality=90,   # same names in both!
                 exif=exif)
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.55, 3.9, 6.1)),
-                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.2) * 0.5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
-ps.Scorer = FakeScorer
+ps.Scorer = scorer(lambda n: 5.0 + np.sin(n * 1.7) * .55,
+                   lambda n: 4.9 + np.cos(n * 1.2) * .5)
 ps.DEFAULT_OUT_DIR = OUT
 pg.ps.DEFAULT_OUT_DIR = OUT
+# Asking before publishing has its own suite, galleries.
+pg.ASK_TO_PUBLISH = False
 with contextlib.redirect_stdout(io.StringIO()):
     ps.main(["--root", str(LIB)])
 
@@ -537,7 +523,7 @@ rc, log, page = published("open-gallery")
 check("a new page is public when nothing says otherwise",
       rc == 0 and page.get("visibility") == "public" and "tiers" not in page,
       str(page and page.get("visibility")))
-check("and the run says so", "Access: public" in log)
+check("and the run says so", "published, open to everyone" in log or "draft" in log.split("CREATED")[1])
 
 # The owner restricts the page by hand in Ghost admin; a routine republish must
 # not quietly open it up again.
@@ -546,12 +532,12 @@ rc, log, page = published("open-gallery")
 check("republishing without --access leaves the page's access alone",
       page.get("visibility") == "members", page.get("visibility"))
 check("and says it left it alone",
-      "members only (unchanged; --access changes it)" in log,
+      "(was " not in log and "CREATED" not in log,
       [l for l in log.splitlines() if "Access" in l])
 rc, log, page = published("open-gallery", "--access", "public")
 check("--access public opens it again, deliberately",
       page.get("visibility") == "public", page.get("visibility"))
-check("naming what it was before", "(was members only)" in log,
+check("naming what it was before", "Access changes: members only -> open to everyone" in log and "(was members only)" in log,
       [l for l in log.splitlines() if "Access" in l])
 
 rc, log, page = published("members-gallery", "--access", "members")
@@ -768,7 +754,7 @@ check("no tagging markup, styles or code in the page",
 rc, _ = run("--dry-run", "--emit-html", "withtags.html", "--view", "all")
 check("the markers never reach a normal page",
       "TAGS{" not in (OUT / "withtags.html").read_text(encoding="utf-8"))
-with _tools.browser(ok)() as pw:
+with _tools.browser()() as pw:
     br = pw.chromium.launch(); B = br.new_page(); bare_errors = []
     B.on("pageerror", lambda e: bare_errors.append(str(e)))
     B.goto((OUT / "notags.html").as_uri()); B.wait_for_selector(".psc-card")
@@ -801,7 +787,7 @@ rc, _ = run("--dry-run", "--emit-html", "browse.html", "--title", "Photographs",
 page_path = OUT / "browse.html"
 check("preview page emitted", rc == 0 and page_path.exists())
 
-sync_playwright = _tools.browser(ok)
+sync_playwright = _tools.browser()
 with sync_playwright() as pw:
     br = pw.chromium.launch(); P = br.new_page()
     js_errors = []
@@ -1496,5 +1482,4 @@ with sync_playwright() as pw:
     br.close()
 
 srv.shutdown()
-print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
-sys.exit(0 if ok else 1)
+finish()

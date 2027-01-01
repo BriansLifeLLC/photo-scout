@@ -9,6 +9,9 @@ Uploads the shortlisted thumbnails and previews into Ghost's own image storage,
 then creates or updates a single Ghost page containing the gallery. Photographs
 end up served from your domain by Ghost, with no external image host.
 
+The shortlist is TOP PICK and STRONG. --all-photos adds the MAYBE and LOW
+photographs, and --show-hidden the ones you have hidden; each asks first.
+
 With --s3-upload they go to a private S3-compatible bucket instead (Backblaze B2,
 Amazon S3 and others), served by the image Worker in worker/ to visitors Ghost
 would show the gallery to. photo_scout_s3.py has the details.
@@ -99,6 +102,7 @@ import os
 import re
 import sqlite3
 import sys
+import textwrap
 import time
 import unicodedata
 import urllib.error
@@ -106,13 +110,14 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 # Reuse the scoring project's helpers rather than duplicating them.
 import photo_scout as ps  # noqa: E402
+import photo_scout_galleries as gal  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +152,7 @@ UPLOAD_PREFIX = "psc"               # marks our uploads in Ghost's media library
 # run ever falls back to this: a real publish writes a local copy only on request.
 DRYRUN_HTML = "ghost_dryrun.html"
 
-# Only these verdicts are published.
+# Only these verdicts are published, unless --all-photos asks for the rest.
 PUBLISH_VERDICTS = ps.SHORTLIST_VERDICTS
 
 JWT_TTL_SECONDS = 300               # Ghost rejects anything longer than 5 minutes
@@ -162,15 +167,8 @@ USER_AGENT = "photo-scout-ghost/1.0 (+https://github.com/ - Ghost Admin API clie
 # Identity
 # ---------------------------------------------------------------------------
 
-def photo_id_for(rel_path: str) -> str:
-    """
-    Stable 16-hex-character public identifier for a photograph.
-
-    Normalized to forward slashes and lower case so a Windows-scored library and
-    a Linux-scored one produce identical ids for the same photograph.
-    """
-    norm = rel_path.replace("\\", "/").strip("/").lower()
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+# Shared with photo_scout, which has to recognize the ids in a file saved from a page.
+photo_id_for = ps.photo_id_for
 
 
 def upload_filename(photo_id: str, kind: str) -> str:
@@ -516,6 +514,18 @@ class GhostClient:
         pages = out.get("pages") or []
         return pages[0] if pages else None
 
+    def get_page(self, page_id: str) -> Optional[dict]:
+        """A page by the ID Ghost gave it, whatever its slug is now, or None if it is gone."""
+        out = self._request("GET", f"/pages/{urllib.parse.quote(page_id, safe='')}/?formats=lexical",
+                            allow_404=True)
+        pages = out.get("pages") or []
+        return pages[0] if pages else None
+
+    def post_at(self, slug: str) -> bool:
+        """Whether a post has this slug. Ghost lets a post and a page share one."""
+        return bool(self._request("GET", f"/posts/slug/{urllib.parse.quote(slug)}/",
+                                  allow_404=True).get("posts"))
+
     def browse_all(self, resource: str) -> list:
         """Every post or page on the site, in every status, a hundred at a time."""
         found, page = [], 1
@@ -599,6 +609,7 @@ class Manifest:
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(MANIFEST_SCHEMA)
+        self.galleries = gal.Records(self.conn)
         self.conn.commit()
 
     def get(self, photo_id: str, kind: str) -> Optional[sqlite3.Row]:
@@ -642,12 +653,7 @@ class Manifest:
 # Selecting what to publish
 # ---------------------------------------------------------------------------
 
-def library_root(row) -> Optional[str]:
-    """The library folder a row was scored under: its path, less its path within it."""
-    path, rel = row["path"] or "", row["rel_path"] or ""
-    if rel and path.endswith(rel) and len(path) > len(rel):
-        return path[: -len(rel)]
-    return None
+library_root = ps.library_root
 
 
 class LibraryUnreachable(Exception):
@@ -658,7 +664,8 @@ class LibraryUnreachable(Exception):
         self.folders = folders
 
 
-def load_shortlist(scores_db: Path, out_dir: Path, root: Optional[Path] = None) -> list[dict]:
+def load_shortlist(scores_db: Path, out_dir: Path, root: Optional[Path] = None,
+                   hides: Optional[dict] = None, all_photos: bool = False) -> list[dict]:
     """
     Read the shortlist out of scores.sqlite3 (read-only) and pair each row with
     its local thumbnail and preview files.
@@ -670,26 +677,41 @@ def load_shortlist(scores_db: Path, out_dir: Path, root: Optional[Path] = None) 
     reached, so an unreachable one raises LibraryUnreachable rather than
     publishing photographs that may have been hidden. root names the library;
     without it, each row's own is worked out from its recorded paths.
+
+    Photographs hidden in the report, listed in tags.json, are left out with their
+    near-duplicates. A tags.json that cannot be read raises TagsUnreadable, for
+    the same reason. hides, if given, is filled in with what that did:
+    "items" left out, ready to publish if they are asked for, "back" (photo_id to
+    paths, for those on the page that were hidden before), and the "hidden" and
+    "returned" paths for the record. Choices saved from a page are taken in
+    first.
+
+    all_photos takes every verdict, not only the shortlist. Everything above
+    still applies.
     """
     uri = f"file:{urllib.parse.quote(str(scores_db))}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     rows = conn.execute("SELECT * FROM photos WHERE error IS NULL AND dup_of IS NULL").fetchall()
+    every = conn.execute("SELECT path, rel_path, filename, dup_of FROM photos").fetchall()
     conn.close()
+    ps.import_web_hides(out_dir, every)
+    keys = ps.hide_keys(ps.read_tags_file(out_dir))      # raises if it can't be trusted
+    was_hidden, returned = ps.load_hide_record(out_dir)
 
     # Graded here, with the scoring script's settings as they are now, so the
     # page follows a change to them even before photo_scout.py next runs. The
     # database is only read.
-    ps.load_calibration(out_dir)
+    ps.load_calibration(out_dir, quiet=True)
     graded = []
     for r in rows:
         if r["laion_raw"] is None:
-            grade = (r["verdict"], r["composite"] or 0.0, r["note"] or "")
+            grade = (r["verdict"] or "LOW", r["composite"] or 0.0, r["note"] or "")
         else:
             res = ps.result_from_row(r)
             ps.compose(res)
             grade = (res.verdict, res.composite, res.note)
-        if grade[0] in PUBLISH_VERDICTS:
+        if all_photos or grade[0] in PUBLISH_VERDICTS:
             graded.append((r, *grade))
     graded.sort(key=lambda g: -g[2])
 
@@ -703,6 +725,12 @@ def load_shortlist(scores_db: Path, out_dir: Path, root: Optional[Path] = None) 
             except OSError:
                 reachable[folder] = False
         return reachable[folder]
+
+    tagged = ps.with_near_duplicates(every, keys)
+    # What was unhidden on a Ghost page was unhidden on purpose.
+    returned = (returned | was_hidden) - tagged - keys - ps.load_unhidden(out_dir)
+    hidden_items: list[dict] = []
+    back: dict[str, list[str]] = {}
 
     items = []
     for r, verdict, score, note in graded:
@@ -729,12 +757,14 @@ def load_shortlist(scores_db: Path, out_dir: Path, root: Optional[Path] = None) 
             missing += 1
             continue
         pid = photo_id_for(rel)
+        if r["path"] in returned:
+            back[pid] = sorted(ps.with_near_duplicates(every, {r["path"]}))
         # photo_scout names previews with the same hash as thumbnails; only the
         # directory differs.
         stem = ps.thumb_name(r["path"])
         thumb = out_dir / "thumbs" / stem
         preview = out_dir / "previews" / stem
-        items.append({
+        (hidden_items if r["path"] in tagged else items).append({
             "photo_id": pid,
             # Relative to out_dir, so a locally-emitted preview page can point at
             # the real files on disk instead of at URLs that don't exist yet.
@@ -758,6 +788,9 @@ def load_shortlist(scores_db: Path, out_dir: Path, root: Optional[Path] = None) 
     if missing:
         ps.log(f"Left out: {missing} photograph(s) no longer where they were scored "
                "(moved, renamed or deleted).")
+    ps.note_moved(keys)
+    if hides is not None:
+        hides.update(items=hidden_items, back=back, hidden=tagged | keys, returned=returned)
     return items
 
 
@@ -806,6 +839,43 @@ def upload_all(todo: list[tuple], stats: dict, send) -> None:
         ps.log(f"  {n} of {total}  {item['filename']} {what}{time_left(took, total - n)}")
 
 
+def digest_of(item: dict, kind: str, local: Path) -> str:
+    """The file's content hash, worked out once a run."""
+    if f"{kind}_sha" not in item:
+        item[f"{kind}_sha"] = ps.sha256_file(local)
+    return item[f"{kind}_sha"]
+
+
+def upload_size(manifest: Manifest, items: list[dict], store=None, dest: str = "",
+                folder: str = "", slug: str = "") -> tuple[int, int, int]:
+    """
+    (files to send, their bytes, files already there), without sending any. dest
+    is the gallery's place in a bucket, '' for Ghost. Without a store, as in a
+    dry run, the records say what is there.
+    """
+    import photo_scout_s3 as s3
+    present = store.list_keys(s3.object_key(folder, slug)) if store else None
+    send = size = there = 0
+    for item in items:
+        for kind in ("thumb", "preview"):
+            local = item[f"{kind}_local"]
+            if local is None:
+                continue
+            digest = digest_of(item, kind, local)
+            if dest and present is not None:
+                have = s3.object_key(folder, slug, s3.object_name(item["photo_id"], kind, digest)) in present
+            else:
+                row = (manifest.s3_get(dest, item["photo_id"], kind) if dest
+                       else manifest.get(item["photo_id"], kind))
+                have = bool(row and row["local_sha"] == digest)
+            if have:
+                there += 1
+            else:
+                send += 1
+                size += local.stat().st_size
+    return send, size, there
+
+
 def publish_images(client: Optional[GhostClient], manifest: Manifest,
                    items: list[dict], dry_run: bool) -> dict:
     stats = {"uploaded": 0, "reused": 0, "missing": 0, "bytes": 0, "would_upload": 0}
@@ -818,7 +888,7 @@ def publish_images(client: Optional[GhostClient], manifest: Manifest,
                 stats["missing"] += 1
                 continue
 
-            digest = ps.sha256_file(local)
+            digest = digest_of(item, kind, local)
             have = manifest.get(item["photo_id"], kind)
             if have and have["local_sha"] == digest:
                 item[f"{kind}_url"] = have["url_path"]
@@ -871,7 +941,7 @@ def publish_images_s3(store, manifest: Manifest, items: list[dict], *, dest: str
                 item[f"{kind}_url"] = None
                 stats["missing"] += 1
                 continue
-            digest = ps.sha256_file(local)
+            digest = digest_of(item, kind, local)
             name = s3.object_name(item["photo_id"], kind, digest)
             key = s3.object_key(folder, slug, name)
             stats["keys"].add(key)
@@ -915,6 +985,32 @@ def interactive() -> bool:
         return False
 
 
+STYLES = {"bold": "1", "alert": "33", "done": "1;32"}   # yellow and green show on dark and light
+
+
+def colors() -> bool:
+    """Whether the screen shows color. Never for a file, or with NO_COLOR set."""
+    try:
+        if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+            return False
+        if os.name != "nt":
+            return os.environ.get("TERM") != "dumb"
+        import ctypes                           # an older Windows console has to be asked
+        kernel, mode = ctypes.windll.kernel32, ctypes.c_ulong()
+        kernel.GetStdHandle.restype = ctypes.c_void_p
+        out = ctypes.c_void_p(kernel.GetStdHandle(-11))
+        return bool(kernel.GetConsoleMode(out, ctypes.byref(mode))
+                    and kernel.SetConsoleMode(out, mode.value | 4))
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def show(text: str = "", style: str = "") -> None:
+    """A line of the summary: no time in front, and in color where there is any."""
+    print(f"\033[{STYLES[style]}m{text}\033[0m" if style and colors() else text, flush=True)
+    ps.log_only(text)
+
+
 def confirm(question: str, assume_yes: bool) -> bool:
     """
     Ask a yes/no question; anything but y or yes is no.
@@ -924,10 +1020,10 @@ def confirm(question: str, assume_yes: bool) -> bool:
     done unconfirmed.
     """
     if assume_yes:
-        ps.log(f"{question} yes (--yes)")
+        show(f"{question} yes (--yes)")
         return True
     if not interactive():
-        ps.log(f"{question} no - nobody here to answer. Add --yes to answer in advance.")
+        show(f"{question} no - nobody here to answer. Add --yes to answer in advance.")
         return False
     try:
         answer = input(f"{question} [y/N] ")
@@ -1095,11 +1191,8 @@ def run_removal(store, plan: dict, mode: Optional[str], assume_yes: bool,
     where = f"{store.bucket}/{plan['gallery']}"
     if not mode:
         if n:
-            ps.log(f"NOTE: {n} file(s) ({s3.human_bytes(size)}) in {where} are not used "
-                   "by this gallery.")
-            ps.log("      They stay until you publish with --s3-delete soft or "
-                   "--s3-delete delete")
-            ps.log("      (--s3-delete lists them first).")
+            tell(f"{n:,} unused file{'' if n == 1 else 's'} ({s3.human_bytes(size)}) in the bucket. Publish "
+                 "with --s3-delete to list them, or --s3-delete soft to remove them")
         return 0
     if not n and not (n_old and mode != "soft"):
         ps.log(f"Delete check: nothing in {where} to remove.")
@@ -1251,6 +1344,8 @@ GALLERY_CSS = """
   margin:0 -16px 14px;padding:10px 16px;border-bottom:1px solid var(--psc-line)}
 .psc-bar button,.psc-bar select,.psc-bar input{background:#242424;color:var(--psc-fg);
   border:1px solid #3a3a3a;border-radius:6px;padding:6px 11px;font-size:13px;cursor:pointer}
+/* One height for the whole bar, the search box's. A phone keeps its own sizes. */
+@media (min-width:601px){.psc-bar button,.psc-bar select{min-height:34px}}
 .psc-bar button.on{background:#2f6f4f;border-color:#3f8f68}
 .psc-bar input{flex:1;min-width:180px;cursor:text}
 .psc-count{color:var(--psc-mut);font-size:12.5px;margin-left:auto}
@@ -1271,7 +1366,8 @@ __HEADCSS__
    than the track minimum, which is what produces sideways scroll on phones. */
 .psc-grid{display:grid;gap:14px;
   grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--psc-colw)),1fr))}
-.psc-card{background:var(--psc-card);border:1px solid var(--psc-line);border-radius:10px;overflow:hidden}
+.psc-card{background:var(--psc-card);border:1px solid var(--psc-line);border-radius:10px;overflow:hidden;
+  display:flex;flex-direction:column}
 /* The thumbnail is a button, not a bare image: opening a photograph has to be
    possible from the keyboard, and a click handler on an <img> is not. It is
    stripped back to nothing so the card looks exactly as it did. */
@@ -1287,11 +1383,21 @@ __HEADCSS__
 /* The toolbar is pinned, so a card tabbed to near the top of the window would
    be scrolled under it. This keeps the focused thing in view (WCAG 2.4.11). */
 .psc-card,.psc-fold{scroll-margin-top:110px}
-.psc-body{padding:9px 11px 11px}
+.psc-body{padding:9px 11px 11px;flex:1;display:flex;flex-direction:column}
+/* What can be done with a photograph sits at the foot of its card, lined up
+   across a row of cards however long the text above them runs. */
+.psc-acts{display:flex;align-items:center;gap:10px;margin-top:auto;min-height:24px}
+.psc-body > :has(+ .psc-acts){margin-bottom:9px}
+.psc-note + .psc-acts,.psc-specs + .psc-acts{padding-top:7px;
+  border-top:1px solid #2a2a2a}
+.psc-acts .psc-hearts{margin:0 0 0 -4px}
+.psc-acts .psc-hcount:empty{display:none}
 .psc-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
 .psc-badge{font-size:10px;letter-spacing:.06em;padding:2px 7px;border-radius:99px;font-weight:700}
 .psc-TOPPICK{background:#1e5f3f;color:#8ff0bd}
 .psc-STRONG{background:#1f4a63;color:#9fd8f5}
+.psc-MAYBE{background:#5a4a1c;color:#f0d79a}
+.psc-LOW{background:#3a3a3a;color:#b8b8b8}
 .psc-name{font-weight:600;font-size:12.5px;word-break:break-all;margin-top:4px}
 /* Two muted lines, split by how long each can get. .psc-meta holds the folder:
    one free-text field of unbounded length, so it takes the whole line and
@@ -1299,8 +1405,13 @@ __HEADCSS__
    of predictable width - date, time, dimensions, megapixels - and WRAPS instead
    of clipping, so none of them can be cut off. They shared a line until a long
    folder name was found pushing the date and resolution out of sight. */
-.psc-meta{color:var(--psc-mut);font-size:11.5px;margin-top:3px;
+.psc-meta{color:#7fc4ff;font-size:11.5px;margin-top:3px;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* A button, since it opens the folder. As wide as its text and no wider, so the
+   empty end of the line is not a link. */
+.psc-card .psc-meta{display:block;align-self:flex-start;max-width:100%;min-height:24px;padding:0;
+  border:0;background:none;text-align:left;cursor:pointer}
+.psc-card .psc-meta:hover{text-decoration:underline}
 .psc-specs{color:#858585;font-size:11px;margin-top:2px;line-height:1.45;
   font-variant-numeric:tabular-nums}
 /* Each fact is atomic: a break may fall between the date and the time, or
@@ -1493,6 +1604,27 @@ __HEADCSS__
 .psc-bar .psc-views button.on{background:#54452a;border-color:#b09468;color:#f5e9d0}
 .psc-bar .psc-likedonly.on{background:#732c40;border-color:#c2607a;color:#ffe0e7}
 
+/*HIDE{*/
+.psc-shows{display:inline-flex}
+.psc-shows button{border-radius:0;margin:0}
+.psc-shows button:first-child{border-radius:6px 0 0 6px}
+.psc-shows button:last-child{border-radius:0 6px 6px 0;margin-left:-1px}
+.psc-bar .psc-shows button.on{position:relative;z-index:1;background:#23435c;
+  border-color:#5a8fb5;color:#dcedf9}
+.psc-hide{display:inline-flex;align-items:center;gap:6px;min-height:24px;
+  color:#b6b6b6;font-size:12px;cursor:pointer}
+.psc-hide input{margin:0;width:15px;height:15px}
+.psc-acts .psc-hide + .psc-hearts{margin:0 -4px 0 auto}
+.psc-card.psc-hid{border-color:#7a4a4a}
+.psc-card.psc-hid .psc-shot{opacity:.45}
+.psc-card.psc-hid .psc-name::before{content:"HIDDEN";display:inline-block;font-size:10px;
+  letter-spacing:.06em;font-weight:700;padding:1px 7px;margin-right:6px;
+  border-radius:99px;background:#5c2a2a;color:#f5b8b8}
+/* With only the hidden ones showing, every card is one: nothing needs marking. */
+.psc-onlyhid .psc-card.psc-hid{border-color:var(--psc-line)}
+.psc-onlyhid .psc-card.psc-hid .psc-shot{opacity:1}
+.psc-onlyhid .psc-card.psc-hid .psc-name::before{display:none}
+/*}HIDE*/
 /* The index shares the photo grid's column track, so a tile is exactly as wide
    as a card and the two views line up when you switch between them. */
 /* Only the outline is colored, and it comes from --folder-outline via
@@ -1636,6 +1768,9 @@ __HEADCSS__
      them together; the other controls follow on the next row. */
   .psc-searchwrap,.psc-count{order:1}
   .psc-sort,.psc-zoom{order:2}
+/*HIDE{*/
+  .psc-savehid{order:2}
+/*}HIDE*/
 /*TAGS{*/
   .psc-save,.psc-load{order:2}
   /* Gives way, so the sort, both tag buttons and the zoom share one row. */
@@ -1694,7 +1829,18 @@ GALLERY_JS = r"""
   // the viewport, and a Ghost theme may apply one anywhere above us. Hanging it
   // off body removes that whole class of breakage.
   if (lb.parentNode !== document.body) document.body.appendChild(lb);
-  var band = 'all', query = '', likedOnly = false;
+  var query = '', likedOnly = false;
+  // The ratings picked. None means all of them.
+  var bands = [], bandBtns = root.querySelectorAll('.psc-bar button[data-band]');
+  function setBands(list){
+    // Every rating picked is the same as All.
+    bands = list.length < bandBtns.length - 1 ? list : [];
+    bandBtns.forEach(function(b){
+      var on = b.dataset.band === 'all' ? !bands.length : bands.indexOf(b.dataset.band) >= 0;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
   // Empty when the gallery was published without --hearts-url, in which case
   // no heart button is rendered at all.
   var HEARTS_API = root.dataset.hearts || '';
@@ -1809,7 +1955,9 @@ GALLERY_JS = r"""
     // The folder alone on its line. It is the only unbounded field, so it is
     // the only one allowed to truncate; the title shows it in full on hover.
     if (p.f){
-      var mt = document.createElement('div'); mt.className='psc-meta';
+      var mt = document.createElement('button');
+      mt.type = 'button'; mt.className = 'psc-meta';
+      mt.addEventListener('click', function(){ navWholeFolder(p.g); });
       mt.textContent = p.f;
       mt.title = p.f;
       b.appendChild(mt);
@@ -1839,6 +1987,16 @@ GALLERY_JS = r"""
       b.appendChild(nt);
     }
 
+    // What can be done with this photograph, in one row under everything else.
+    var acts = document.createElement('div'); acts.className = 'psc-acts';
+/*HIDE{*/
+    var hl = document.createElement('label'); hl.className = 'psc-hide';
+    var hx = document.createElement('input'); hx.type = 'checkbox';
+    hx.setAttribute('aria-label', 'Hide ' + (p.n || 'this photograph'));
+    hx.addEventListener('change', function(){ setHidden(i, hx.checked); });
+    hl.appendChild(hx); hl.appendChild(document.createTextNode('hide'));
+    acts.appendChild(hl);
+/*}HIDE*/
 /*TAGS{*/
     // Editable tag row. Chips are painted in renderCardTags once TAGS has been
     // merged with whatever this visitor stored last time.
@@ -1870,8 +2028,9 @@ GALLERY_JS = r"""
       var hc = document.createElement('span');
       hc.className = 'psc-hcount';
       hrow.appendChild(hb); hrow.appendChild(hc);
-      b.appendChild(hrow);
+      acts.appendChild(hrow);
     }
+    if (acts.firstChild) b.appendChild(acts);
 
     c.appendChild(b);
 /*TAGS{*/
@@ -1927,16 +2086,104 @@ GALLERY_JS = r"""
 
   var counter = root.querySelector('.psc-count');
 
+/*HIDE{*/
+  // ---- hiding, with --show-hidden ------------------------------------------
+  // The page carries what was hidden when it was published. Changes made here
+  // are kept in this browser until the save button downloads them for Photo Scout,
+  // which works from them on its next run. photo_id to true (hide) or false.
+  var HID_KEY = 'psc-hidden:' + location.pathname, CHANGED = Object.create(null);
+  try {
+    var kept = JSON.parse(localStorage.getItem(HID_KEY) || '{}');
+    DATA.forEach(function(p){
+      // One the page has since caught up with is finished with. Otherwise it
+      // would overrule a later choice made somewhere else.
+      if (typeof kept[p.id] === 'boolean' && kept[p.id] !== !!p.h) CHANGED[p.id] = kept[p.id];
+    });
+    localStorage.setItem(HID_KEY, JSON.stringify(CHANGED));
+  } catch (e) {}
+  var showsEl = root.querySelector('.psc-shows');
+  var visBtn = root.querySelector('.psc-showvis'), hidBtn = root.querySelector('.psc-showhid');
+  // One button saves everything there is to save: the tags as well, if this page
+  // has them. Photo Scout takes the hidden part and leaves the tags alone.
+  var saveHid = root.querySelector('.psc-savehid'), SAVE_AS = saveHid.textContent;
+  var seeVis = true, seeHid = false;
+  function isHid(p){ return p.id in CHANGED ? CHANGED[p.id] : !!p.h; }
+  function markShows(){
+    var n = DATA.filter(isHid).length;
+    showsEl.style.display = n ? '' : 'none';
+    if (!n){ seeVis = true; seeHid = false; }
+    hidBtn.textContent = 'Hidden (' + n + ')';
+    [[visBtn, seeVis], [hidBtn, seeHid]].forEach(function(b){
+      b[0].classList.toggle('on', b[1]);
+      b[0].setAttribute('aria-pressed', b[1] ? 'true' : 'false');
+    });
+    root.classList.toggle('psc-onlyhid', seeHid && !seeVis);
+    saveHid.textContent = SAVE_AS + (Object.keys(CHANGED).length ? ' *' : '');
+  }
+  // Switching off the only one on turns the other on.
+  visBtn.onclick = function(){ var v = seeVis; seeVis = !v; seeHid = v || seeHid; apply(); };
+  hidBtn.onclick = function(){ var h = seeHid; seeHid = !h; seeVis = h || seeVis; apply(); };
+  function setChoices(next){
+    CHANGED = next;
+    try { localStorage.setItem(HID_KEY, JSON.stringify(CHANGED)); } catch (e) {}
+    apply();
+  }
+  function setHidden(i, on){
+    var p = DATA[i];
+    if (on === !!p.h) delete CHANGED[p.id]; else CHANGED[p.id] = on;
+    try { localStorage.setItem(HID_KEY, JSON.stringify(CHANGED)); } catch (e) {}
+    apply();
+    toast((on ? 'Hidden: ' : 'No longer hidden: ') + (p.n || 'photograph') +
+          '. Press ' + SAVE_AS + ' when you are done.', 'Undo', function(){ setHidden(i, !on); });
+  }
+  saveHid.onclick = function(){
+    var out = {hidden: [], unhidden: []}, some = false;
+/*TAGS{*/
+    for (var k in TAGS) if (TAGS[k].length){ out[k] = TAGS[k]; some = true; }
+/*}TAGS*/
+    for (var id in CHANGED) out[CHANGED[id] ? 'hidden' : 'unhidden'].push(id);
+    if (!some && !out.hidden.length && !out.unhidden.length){
+      toast('Nothing has changed since this page was published'); return; }
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 2)],
+                                          {type:'application/json'}));
+    a.download = 'psc-web-hidden.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); }, 2000);
+    toast('psc-web-hidden.json downloaded. Put it in the Photo Scout output folder.');
+  };
+/*}HIDE*/
+
 /*TAGS{*/
   // ---- tagging ------------------------------------------------------------
   // Everything here lives in the visitor's own browser. Nothing is sent to
   // Ghost, and tags are keyed by photo_id, so no path from the photographer's
   // disk is ever published.
-  var STORE_KEY = 'psc-tags:' + location.pathname;
+  //
+  // They are kept under the gallery's own name, which stays the same when the
+  // page is renamed in Ghost. A local copy has no name and goes by its address.
+  var NAME = root.getAttribute('data-psc-name');
+  var STORE_KEY = 'psc-tags:' + (NAME || location.pathname);
   var TAGS = {}, storageWorks = true;
+  function readTags(key){
+    try {
+      var saved = JSON.parse(localStorage.getItem(key) || '{}'), out = {};
+      for (var k in saved) if (Array.isArray(saved[k])) out[k] = saved[k];
+      return out;
+    } catch (e) { return {}; }
+  }
   try {
-    var saved = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
-    for (var k in saved) if (Array.isArray(saved[k])) TAGS[k] = saved[k];
+    if (NAME && localStorage.getItem(STORE_KEY) === null){
+      // The first time, bring in tags saved under the page's address, then any
+      // under addresses it had before.
+      var paths = (root.getAttribute('data-psc-was') || '').split(' ').filter(Boolean)
+        .map(function(slug){ return location.pathname.replace(/[^\/]+\/?$/, slug + '/'); });
+      [location.pathname].concat(paths).forEach(function(path){
+        var had = readTags('psc-tags:' + path);
+        DATA.forEach(function(p){ if (had[p.id] && !TAGS[p.id]) TAGS[p.id] = had[p.id]; });
+      });
+      localStorage.setItem(STORE_KEY, JSON.stringify(TAGS));
+    } else TAGS = readTags(STORE_KEY);
   } catch (e) {}
 
   // The searchable form of each photograph's tags, kept alongside TAGS so the
@@ -2270,6 +2517,8 @@ GALLERY_JS = r"""
     var next = {}, hit = 0, other = 0;
     var known = {}; DATA.forEach(function(p){ known['k' + p.id] = 1; });
     Object.keys(raw).forEach(function(id){
+      // From a page made with --show-hidden: which photographs were hidden, not anybody's tags.
+      if (id === 'hidden' || id === 'unhidden') return;
       if (!Array.isArray(raw[id]) || !raw[id].length) return;
       if (!known['k' + id]){ other++; return; }
       var seen = {}, list = [];
@@ -2279,18 +2528,41 @@ GALLERY_JS = r"""
       });
       if (list.length){ next[id] = list.sort(function(a,b){ return a.localeCompare(b); }); hit++; }
     });
-    if (!hit){
+    var choices = null;
+/*HIDE{*/
+    if (Array.isArray(raw.hidden) && Array.isArray(raw.unhidden)){
+      choices = {};
+      DATA.forEach(function(p){
+        var on = raw.hidden.indexOf(p.id) >= 0;
+        if ((on || raw.unhidden.indexOf(p.id) >= 0) && on !== !!p.h) choices[p.id] = on; });
+    }
+/*}HIDE*/
+    if (!hit && !choices){
       toast(other ? 'None of the photographs in ' + name + ' are on this page'
                   : 'No tags in ' + name);
       return;
     }
     var before = JSON.parse(JSON.stringify(TAGS));
-    if (allTags().length && !confirm('Replace the tags on this page with the ones in ' +
+    var beforeChoices = null;
+/*HIDE{*/
+    beforeChoices = choices && JSON.parse(JSON.stringify(CHANGED));
+    if (choices && Object.keys(CHANGED).length && !allTags().length &&
+        !confirm('Replace what you have hidden here with the choices in ' + name + '?')) return;
+/*}HIDE*/
+    if (allTags().length && !confirm('Replace the ' + (choices ? 'tags and hidden photographs'
+                                     : 'tags') + ' on this page with the ones in ' +
                                      name + '?')) return;
+/*HIDE{*/
+    if (choices) setChoices(choices);
+/*}HIDE*/
     setTags(next);
     toast('Tags loaded for ' + hit + (hit === 1 ? ' photo' : ' photos') +
           (other ? ', ' + other + ' not on this page' : ''),
-          'Undo', function(){ setTags(before); toast('Put the earlier tags back'); });
+          'Undo', function(){
+/*HIDE{*/
+            if (beforeChoices) setChoices(beforeChoices);
+/*}HIDE*/
+            setTags(before); toast('Put the earlier tags back'); });
   }
   var loadBtn = root.querySelector('.psc-load');
   if (loadBtn) loadBtn.onclick = function(){
@@ -2312,13 +2584,19 @@ GALLERY_JS = r"""
   // that actually exist, which in the folder index is none at all.
   function apply(){
     var n = 0, folderOpen = (view === 'folders' && openGroup >= 0);
+/*HIDE{*/
+    markShows();
+/*}HIDE*/
 /*TAGS{*/
     // Lowercased and wrapped once rather than once per photograph.
     var chips = selected.map(function(t){ return '|' + t.toLowerCase() + '|'; });
 /*}TAGS*/
     for (var i = 0; i < DATA.length; i++){
       var p = DATA[i];
-      var ok = (band === 'all' || p.v === band);
+      var ok = (!bands.length || bands.indexOf(p.v) >= 0);
+/*HIDE{*/
+      if (ok) ok = isHid(p) ? seeHid : seeVis;
+/*}HIDE*/
 /*TAGS{*/
       var tagged = TAGBLOB[p.id] || '';
       // Selected tags are ORed: each chip widens the results rather than
@@ -2345,8 +2623,14 @@ GALLERY_JS = r"""
       if (ok) n++;
     }
     var live = grid.children;
-    for (var k = 0; k < live.length; k++)
+    for (var k = 0; k < live.length; k++){
       live[k].classList.toggle('psc-hidden', !MATCH[+live[k].dataset.idx]);
+/*HIDE{*/
+      var gone = isHid(DATA[+live[k].dataset.idx]);
+      live[k].classList.toggle('psc-hid', gone);
+      live[k].querySelector('.psc-hide input').checked = gone;
+/*}HIDE*/
+    }
     if (inIndex()){
       // n is every photograph that matched, across all the folders still
       // standing, so the two halves of this line answer different questions.
@@ -2355,11 +2639,21 @@ GALLERY_JS = r"""
                             ' · ' + n + ' of ' + DATA.length;
     } else {
       emptyEl.style.display = 'none';
+/*HIDE{*/
+      if (seeHid && !seeVis && !n){
+        emptyEl.textContent = 'No hidden photograph here.';
+        emptyEl.style.display = 'block';
+      }
+/*}HIDE*/
       counter.textContent = n + ' of ' + DATA.length;
       if (folderOpen){
-        crumbN.textContent = n === byGroup[openGroup].length
-          ? n + (n === 1 ? ' photo' : ' photos')
-          : n + ' of ' + byGroup[openGroup].length;
+        var all = byGroup[openGroup].length;
+/*HIDE{*/
+        all = byGroup[openGroup].filter(function(j){
+          return isHid(DATA[j]) ? seeHid : seeVis; }).length;
+/*}HIDE*/
+        crumbN.textContent = n === all
+          ? n + (n === 1 ? ' photo' : ' photos') : n + ' of ' + all;
       }
     }
     // If the grid is refiltered while the overlay is open, rebuild the walk
@@ -2374,11 +2668,13 @@ GALLERY_JS = r"""
       } else show();
     }
   }
-  root.querySelectorAll('.psc-bar button[data-band]').forEach(function(btn){
-    btn.onclick=function(){
-      root.querySelectorAll('.psc-bar button[data-band]').forEach(function(x){
-        x.classList.remove('on');});
-      btn.classList.add('on'); band=btn.dataset.band; apply();
+  bandBtns.forEach(function(btn){
+    btn.onclick = function(){
+      var b = btn.dataset.band, at = bands.indexOf(b);
+      // A page with two ratings switches between them, since both would be All.
+      setBands(b === 'all' ? [] : bandBtns.length < 4 ? [b]
+               : at >= 0 ? bands.filter(function(x){ return x !== b; }) : bands.concat(b));
+      apply();
     };
   });
   var likedBtn = root.querySelector('.psc-likedonly');
@@ -2637,6 +2933,9 @@ GALLERY_JS = r"""
     // Score, date and likes are read off what survived the filters, so the
     // tiles are reordered alongside being repainted.
     sortFolders(indexSort);
+/*HIDE{*/
+    emptyEl.textContent = 'Nothing matches that search.';
+/*}HIDE*/
     emptyEl.style.display = shown ? 'none' : 'block';
     return shown;
   }
@@ -3417,6 +3716,21 @@ GALLERY_JS = r"""
   }
 
   function navFolder(gi){ openFolder(gi); writeLink('folder', true); }
+  // The folder name on a card: that folder, and everything in it, so whatever
+  // was narrowing the page is cleared. Already inside it - a card from a merged
+  // subfolder - there is no new place to add to the history.
+  function navWholeFolder(gi){
+    clearTimeout(qTimer); qTimer = null;
+    qEl.value = ''; query = '';
+/*TAGS{*/
+    selected.length = 0; closeMenu(); renderChips();
+/*}TAGS*/
+    setBands([]); likedOnly = false;
+    if (likedBtn) likedBtn.classList.remove('on');
+    var there = view === 'folders' && openGroup === gi;
+    view = 'folders';
+    openFolder(gi); writeLink('folder', !there);
+  }
   function navPhoto(i){ openLb(i); writeLink('photo', true); }
   // Closing goes Back when this page put the entry there, so Back and the
   // close button agree. Otherwise - a photograph opened straight from a link -
@@ -3539,14 +3853,17 @@ GALLERY_JS = r"""
 folder_group = ps.folder_group
 
 
-def tag_code(source: str, no_tags: bool) -> str:
+def page_code(source: str, no_tags: bool, show_hidden: bool = False) -> str:
     """
-    The page's CSS or script, with everything between its TAGS markers left out
-    for --no-tags, so such a page carries no tagging code at all.
+    The page's CSS or script, without the parts it was not asked for: what is
+    between the TAGS markers for --no-tags, and between the HIDE markers without
+    --show-hidden. A page carries no code for what it does not do.
     """
-    if no_tags:
-        source = re.sub(r"/\*TAGS\{\*/.*?/\*\}TAGS\*/\n?", "", source, flags=re.S)
-    return re.sub(r"/\*(?:TAGS\{|\}TAGS)\*/\n?", "", source)
+    for name, keep in (("TAGS", not no_tags), ("HIDE", show_hidden)):
+        if not keep:
+            source = re.sub(rf"/\*{name}\{{\*/.*?/\*\}}{name}\*/\n?", "", source, flags=re.S)
+        source = re.sub(rf"/\*(?:{name}\{{|\}}{name})\*/\n?", "", source)
+    return source
 
 
 def build_gallery_html(items: list[dict],
@@ -3556,7 +3873,8 @@ def build_gallery_html(items: list[dict],
                        hearts_url: str = "", view: str = "folders",
                        folder_outline: str = DEFAULT_FOLDER_OUTLINE,
                        gate_url: str = "", gallery_slug: str = "",
-                       no_tags: bool = False) -> str:
+                       no_tags: bool = False, show_hidden: bool = False,
+                       all_photos: bool = False, name: str = "", was: tuple = ()) -> str:
     """
     One self-contained HTML card.
 
@@ -3566,6 +3884,13 @@ def build_gallery_html(items: list[dict],
 
     Note what is absent - there are no file:// links. Those are meaningless to a
     visitor and would publish your directory layout.
+
+    show_hidden adds the hide boxes, the Visible and Hidden buttons, and a button that
+    saves the choices along with the tags. all_photos adds the Maybe and Low buttons.
+
+    gallery_slug names the gallery's bucket folder. name is what a visitor's tags are
+    kept under, the same whatever the page's slug; was lists the slugs it had before,
+    to find tags saved by address.
     """
     # Narrowed to the two words it can be before it reaches an attribute. The
     # command line already constrains it; this is for any other caller, so the
@@ -3616,17 +3941,16 @@ def build_gallery_html(items: list[dict],
             "pv": (it.get("preview_rel") or it.get("thumb_rel")) if local
                   else (it.get("preview_url") or it.get("thumb_url")),
         }
+        if show_hidden and it.get("hidden"):
+            entry["h"] = 1
         if it["folder"] and it["folder"] != entry["f"]:
             entry["fr"] = it["folder"]
         payload.append(entry)
 
     data_json = ps.script_json({"g": groups, "p": payload}, ensure_ascii=False)
 
-    top = sum(1 for i in items if i["verdict"] == "TOP PICK")
-    strong = sum(1 for i in items if i["verdict"] == "STRONG")
-
     pal = ps.folder_palette(folder_outline)
-    css = (tag_code(GALLERY_CSS, no_tags).replace("__MAXW__", str(max_width))
+    css = (page_code(GALLERY_CSS, no_tags, show_hidden).replace("__MAXW__", str(max_width))
                       .replace("__COLW__", str(col_width))
                       .replace("__GAPPX__", f"{gap}px")
                       .replace("__FOLDLINE__", pal["line"])
@@ -3642,6 +3966,10 @@ def build_gallery_html(items: list[dict],
     if gate_url and gallery_slug:
         hearts_attr += (f' data-pass="{html.escape(gate_url, quote=True)}"'
                         f' data-psc-gallery="{html.escape(gallery_slug, quote=True)}"')
+    if name:
+        hearts_attr += f' data-psc-name="{html.escape(name, quote=True)}"'
+    if was:
+        hearts_attr += f' data-psc-was="{html.escape(" ".join(was), quote=True)}"'
     # Which view the page opens on. The visitor's own last choice, kept in their
     # browser, wins over this - but only for a page they have already opened.
     view_class = " psc-view-folders" if view == "folders" else ""
@@ -3659,9 +3987,16 @@ def build_gallery_html(items: list[dict],
         '<button class="psc-vall" data-view="all" type="button" '
         'title="Every photograph on one page">All photos</button>'
         '</span>'
+        + ('<span class="psc-shows" role="group" aria-label="Photographs shown" '
+           'style="display:none">'
+           '<button class="psc-showvis" type="button">Visible</button>'
+           '<button class="psc-showhid" type="button">Hidden</button></span>'
+           if show_hidden else '') +
         '<button data-band="all" class="on" type="button">All</button>'
         '<button data-band="TOP PICK" type="button">Top picks</button>'
         '<button data-band="STRONG" type="button">Strong</button>'
+        + ('<button data-band="MAYBE" type="button">Maybe</button>'
+           '<button data-band="LOW" type="button">Low</button>' if all_photos else '')
         + ('<button class="psc-likedonly psc-pending" type="button" '
            'title="Show only photographs someone has liked">Liked</button>'
            if hearts_url else '') +
@@ -3688,10 +4023,13 @@ def build_gallery_html(items: list[dict],
         '<option value="name-desc">File name Z-A</option>'
         '</select>'
         + ('' if no_tags else
-           '<button class="psc-save" type="button" '
-           'title="Download your tags as a file">Save tags</button>'
+           ('' if show_hidden else '<button class="psc-save" type="button" '
+            'title="Download your tags as a file">Save tags</button>') +
            '<button class="psc-load" type="button" '
            'title="Load tags from a file you saved">Load tags</button>') +
+        ('<button class="psc-savehid" type="button" title="Download your choices as a '
+           'file for Photo Scout">Save ' + ('' if no_tags else 'tags &amp; ') + 'hidden</button>'
+           if show_hidden else '') +
         '<span class="psc-zoom">'
         '<button class="psc-smaller" type="button" aria-label="Smaller thumbnails" '
         'title="Smaller thumbnails, more per row">&minus;</button>'
@@ -3699,7 +4037,7 @@ def build_gallery_html(items: list[dict],
         'title="Larger thumbnails, fewer per row">+</button>'
         '</span>'
         f'<span class="psc-count" role="status" aria-live="polite">'
-        f'{top + strong} of {top + strong}</span>'
+        f'{len(items)} of {len(items)}</span>'
         '</div>'
         '<div class="psc-toast" role="status" aria-live="polite"></div>'
         '<div class="psc-crumb">'
@@ -3741,7 +4079,7 @@ def build_gallery_html(items: list[dict],
         'rel="noopener">Photo Scout</a> &middot; scores are model '
         'estimates, not verdicts &mdash; trust your eye.&trade;</div>'
         f'<script type="application/json" class="psc-data">{data_json}</script>'
-        + tag_code(GALLERY_JS, no_tags) +
+        + page_code(GALLERY_JS, no_tags, show_hidden) +
         '</div>'
     )
 
@@ -3786,6 +4124,428 @@ def lexical_with_html_card(inner_html: str) -> str:
 # Orchestration
 # ---------------------------------------------------------------------------
 
+class Plan(NamedTuple):
+    """What is about to be published, for the summary shown before it is."""
+    total: int
+    counts: str                     # "142 top picks, 423 strong"
+    alerts: tuple                   # (line, further lines) for each thing to look at
+    notes: tuple                    # what those mean, in a sentence or two
+    ask: bool                       # one of them takes a yes
+    hints: tuple                    # what to do instead, said after a no
+
+
+def plan_for(args, items: list[dict], held: int, back: list[dict]) -> Plan:
+    """held is how many hidden photographs there are; back, those that no longer are."""
+    total = len(items)
+    counts = [(sum(1 for i in items if i["verdict"] == v), name)
+              for v, name in (("TOP PICK", "top picks"), ("STRONG", "strong"),
+                              ("MAYBE", "maybe"), ("LOW", "low"))]
+    text = ", ".join(f"{n:,} {name}" for n, name in counts[:4 if args.all_photos else 2])
+    extra = sum(n for n, _ in counts[2:])
+    hidden = held if args.show_hidden else 0
+    alerts, notes, hints = [], [], []
+    if extra:
+        alerts.append((f"Includes {extra:,} rated MAYBE or LOW (--all-photos)", ()))
+    if hidden:
+        alerts.append((f"Includes {hidden:,} hidden photo{'' if hidden == 1 else 's'} (--show-hidden)", ()))
+    elif held:
+        text += f" ({held:,} hidden, left out)"
+    flags = " and ".join(["--all-photos"] * bool(extra) + ["--show-hidden"] * bool(hidden))
+    if flags:
+        notes.append("Anyone who can open the page sees these photos"
+                     + (", their ratings and notes." if extra else "."))
+        if args.s3_upload:
+            # soft refuses to remove more than half of a gallery's files.
+            force = (extra + hidden) * 2 > total
+            notes.append(f"Taking them off the page later leaves their images in the bucket. To delete "
+                         f"those too, publish without {flags} and add --s3-delete "
+                         + ("force (can't be undone)." if force else "soft."))
+        else:
+            notes.append("Taking them off the page later leaves their images in Ghost, open to anyone "
+                         f"with their link. To remove those too, publish without {flags}, then run "
+                         "--ghost-cleanup list.")
+        hints.append(f"Leave out {flags} to publish without them.")
+    if back:
+        # It may be on purpose, or a tags.json that took the place of a better
+        # one; only the person publishing knows which.
+        names = [i["rel_path"] for i in back[:10]]
+        if len(back) > 10:
+            names.append(f"and {len(back) - 10} more")
+        alerts.append((f"{len(back):,} photo(s) you had hidden will show: {ps.TAGS_FILE} or the "
+                       "near-duplicates changed", tuple(names)))
+        hints.append(f"To hide them again, tick hide in the report, save the tags and replace {ps.TAGS_FILE}.")
+    return Plan(total, text, tuple(alerts), tuple(notes), bool(flags or back), tuple(hints))
+
+
+OPEN_TO = {"public": "open to everyone", **{k: v for k, v in ACCESS_LABELS.items() if k != "public"}}
+
+
+def state(n: Optional[int], status: str, access: str) -> str:
+    """'2,822 photos, published, members only'."""
+    parts = [f"{n:,} photo{'' if n == 1 else 's'}"] if n is not None else []
+    if status == "draft":
+        parts.append("draft (only for people signed in to Ghost admin, or with its preview link)")
+    else:
+        parts += [shown(status or "unknown", 20), OPEN_TO.get(access, "limited access")]
+    return ", ".join(parts)
+
+
+def tell(text: str, mark: str = "-", steps=()) -> None:
+    """One thing to know once the page is up: '!' for what needs doing, '-' for the rest."""
+    lines = textwrap.wrap(text, 82, break_on_hyphens=False, break_long_words=False)
+    for n, line in enumerate(lines):
+        show(f"    {mark if not n else ' '} {line}", "alert" if mark == "!" else "")
+    for n, step in enumerate(steps, 1):
+        show(f"        {n}. {step}")
+
+
+def page_now(page: dict) -> list[str]:
+    changed = gal.nice_date(page.get("updated_at"), clock=True)
+    return [state(gal.photo_count(gal.card(page)), page.get("status"), page.get("visibility") or "public"),
+            *([f"Last changed {changed}"] if changed else [])]
+
+
+def upload_lines(sizes: Optional[tuple], where: str) -> list[str]:
+    """What will be sent, and where; nothing if it could not be worked out."""
+    if not sizes:
+        return []
+    send, size, there = sizes
+    if not send:
+        return [f"nothing new: all {there:,} images are already in {where}"]
+    import photo_scout_s3 as s3
+    return [f"{send:,} image{'' if send == 1 else 's'}, about {s3.human_bytes(size)}, to {where}",
+            *([f"{there:,} already there {'is' if there == 1 else 'are'} used again"] if there else [])]
+
+
+def show_plan(title: str, url: str, now: list, new: list, alerts, notes, upload=()) -> None:
+    """What is there, what will be, and anything to look at first."""
+    show()
+    show(f"  {title}   {url}", "bold")
+    show()
+    for head, lines in (("Now", now), ("New", new), ("Upload", upload)):
+        for i, line in enumerate(lines):
+            show(f"    {head if not i else '':<10}{line}")
+    if alerts:
+        show()
+    for line, more in alerts:
+        for n, part in enumerate(textwrap.wrap(line, 82, break_on_hyphens=False, break_long_words=False)):
+            show(f"    {' ' if n else '!'} {part}", "alert")
+        for m in more:
+            show(f"        {m}")
+    if notes:
+        show()
+    for note in notes:
+        for line in textwrap.wrap(note, 84, break_on_hyphens=False, break_long_words=False):
+            show(f"    {line}")
+    show()
+
+
+def after_show_hidden(n: int, out_dir: Path, on_s3: bool, no_tags: bool) -> None:
+    """How to take it all off again, said when such a page has just gone up."""
+    what = (f"{n:,} hidden photo{' is' if n == 1 else 's are'} on this page" if n else
+            "This page has the hide boxes on it") + ". When you have finished:"
+    steps = [f"If you changed anything there, press Save {'' if no_tags else 'tags & '}hidden, and "
+             f"put the file in\n           {out_dir}",
+             "Publish again without --show-hidden"
+             + (". Add --s3-delete soft to delete their images too" if on_s3 else "")]
+    if not on_s3:
+        steps.append("Run --ghost-cleanup list, to clear their images out of a self-hosted Ghost")
+    tell(what, "!" if n else "-", steps)
+
+
+class Spot(NamedTuple):
+    """Where a gallery is going: the page it replaces, if any, and its bucket folder."""
+    page: Optional[dict]
+    folder: str
+    name: str = ""                  # what visitors' tags are kept under
+    was: tuple = ()                 # slugs the page had before
+    moved: tuple = ()               # (record, page) to put right once this is published
+
+
+# Publishing takes a yes. The test suites that are not about that turn it off.
+ASK_TO_PUBLISH = True
+
+
+def refuse(page: dict) -> None:
+    ps.log(f"ERROR: /{page['slug']}/ is a page Photo Scout did not make "
+           f"({shown(page.get('title') or 'no title', 80)}).")
+    ps.log("       It is never replaced, not even with --yes. Choose another --slug.")
+
+
+def ask_which(slug: str, page: dict, args) -> str:
+    """'update' the gallery renamed to page, make a 'new' one, or '' to stop."""
+    if not interactive():
+        ps.log("Stopped. Nothing was published, because --yes can't say which you want:")
+        ps.log(f"  --slug {page['slug']} updates that gallery")
+        ps.log(f"  --slug {slug} --new-gallery makes a new, separate one")
+        return ""
+    show(f"  1. Update it at /{page['slug']}/")
+    # A new page does not take on the renamed one's access.
+    show(f"  2. Make a new, separate gallery at /{slug}/ "
+         f"({'draft' if args.status == 'draft' else OPEN_TO[args.access or 'public']})")
+    show("  3. Stop")
+    try:
+        answer = input("  Which? [1/2/3, Enter to stop] ").strip()
+    except EOFError:
+        answer = ""
+    if answer not in ("1", "2"):
+        ps.log("Stopped. Nothing was published.")
+        return ""
+    return {"1": "update", "2": "new"}[answer]
+
+
+def find_spot(client, manifest: Manifest, args, site: str, place: str, plan: Plan,
+              upload, unseen: str = "that needs the key") -> Optional[Spot]:
+    """
+    Look at what is at --slug before anything is uploaded, show what publishing
+    will do, and ask, once, if anything about it takes a yes.
+
+    place is the bucket destination up to the gallery's own folder, '' when the
+    images go to Ghost. upload(folder) gives the lines about what will be sent.
+    None means stop. args.slug follows a renamed gallery.
+    Without a client, which a dry run may not have, it only shows the plan.
+    """
+    def url(slug):
+        return f"{args.site.rstrip('/')}/{slug}/"
+
+    if client is None:
+        show_plan("DRY RUN", url(args.slug), [f"not checked: {unseen}"],
+                  [state(plan.total, args.status, args.access or "public"), plan.counts],
+                  plan.alerts, plan.notes, upload(args.slug))
+        return Spot(None, args.slug)
+    ps.log(f"Checking {url(args.slug)}")
+    records, search = manifest.galleries, gal.Search(client)
+    found = gal.locate(client, records, search, site, args.slug, bool(place))
+    page, record, moved, beside = found.page, found.record, (), False
+    alerts, notes, hints = list(plan.alerts), list(plan.notes), list(plan.hints)
+    ask = plan.ask or ASK_TO_PUBLISH
+    title, question, now = "NEW GALLERY", "Publish this gallery?", ["nothing at this address"]
+
+    if found.kind == "here":
+        if not gal.card(page):
+            if not args.dry_run:
+                refuse(page)
+                return None
+            alerts.append((f"Photo Scout did not make the page there ({shown(page.get('title') or 'no title', 80)}), "
+                           "so publishing would stop", ()))
+        elif args.new_gallery and not args.dry_run:
+            ps.log(f"ERROR: --new-gallery, but /{args.slug}/ already exists. Choose another --slug.")
+            return None
+    elif found.kind == "unclear":
+        names = ", ".join(f"/{s}/" for s in found.others)
+        if not args.new_gallery and not args.dry_run:
+            ps.log(f"Stopped. No page is at /{args.slug}/ now, but more than one names its bucket "
+                   f"folder: {names}.")
+            ps.log("Nothing was published. Use --slug with one of those to update it, or")
+            ps.log(f"--slug {args.slug} --new-gallery to make a new, separate gallery.")
+            return None
+        alerts.append((f"More than one page names this gallery's bucket folder: {names}", ()))
+        record = None
+    elif found.kind == "renamed" and args.new_gallery:
+        now.append(f"The gallery that was here is now at /{page['slug']}/, and is not changed")
+        moved = ((record, page),) if record else ()
+        page, record, beside = None, None, True
+    elif found.kind == "deleted":
+        if record:
+            title, question = "DELETED GALLERY", "Publish it again?"
+            now = ["no page here: it was deleted from Ghost"
+                   + (f", last published {gal.nice_date(record['published_at'])}"
+                      if record["published_at"] else "")]
+            alerts.append(("This gallery was deleted. Publishing makes a new page at the same address", ()))
+        elif place and place + args.slug in records.uploads():
+            last = records.uploads()[place + args.slug][1]
+            now.append(f"Images were uploaded for it {gal.nice_date(last)}, so its page may have been deleted")
+        access = record["access"] if record else "public"
+        if access != "public" and not args.access:
+            alerts.append((f"It was {ACCESS_LABELS.get(access, 'limited')}. The new page is open to everyone "
+                           f"once published. Add --access {access} to keep it as it was", ()))
+
+    renamed = found.kind == "renamed" and page is not None
+    access = args.access or (page.get("visibility") if page else "") or "public"
+    if page:
+        title, now = "UPDATE GALLERY", page_now(page)
+        question = "Update this gallery?"
+        hints.append("To make another gallery instead, use a different --slug.")
+        was_access, live = page.get("visibility") or "public", page.get("status") == "published"
+        if renamed:
+            title = "RENAMED GALLERY"
+            now.append(f"Was at /{args.slug}/ when last published here")
+        elif record and record["slug"] != page["slug"]:
+            now.append(f"Was at /{record['slug']}/ when last published here, and renamed in Ghost")
+        elif not record and gal.card(page):
+            title, question = "REPLACE GALLERY", "Replace this gallery?"
+            alerts.append(("This computer has no record of publishing it. Its content will be replaced", ()))
+        if live and args.status == "draft":
+            alerts.append(("Goes OFFLINE: it becomes a draft. Add --status published to keep it up", ()))
+        elif not live and args.status == "published":
+            alerts.append(("Goes LIVE: it is a draft now", ()))
+        if args.access and access != was_access:
+            alerts.append((f"Access changes: {OPEN_TO.get(was_access, 'limited access')} -> {OPEN_TO[access]}", ()))
+    if access != "public" and (not page or args.access and access != (page.get("visibility") or "public")):
+        notes.append("Members sign in through Ghost. For a private gallery, sign-up has to be "
+                     "invite-only (Settings -> Membership).")
+    if not page and not args.dry_run:
+        try:
+            if client.post_at(args.slug):
+                alerts.append((f"A post also has the address /{args.slug}/, and visitors may see it instead. "
+                               "A different --slug avoids that", ()))
+        except (GhostError, OSError):
+            ps.log("NOTE: could not check whether a post has the same address.")
+
+    def folder_for(page, record):
+        return (gal.pick_folder(client, records, search, site, page["slug"] if page else args.slug,
+                                page, record, place) if place else args.slug)
+
+    folder = folder_for(page, record)
+    show_plan("DRY RUN" if args.dry_run else title, url(page["slug"] if page else args.slug), now,
+              [state(plan.total, args.status, access), plan.counts], alerts, notes, upload(folder))
+    if args.dry_run:
+        if page and gal.card(page):
+            show("  Publishing would ask " + ("whether to update this gallery or make a new one."
+                                               if renamed else "before updating it."))
+    elif renamed:
+        choice = ask_which(args.slug, page, args)
+        if not choice:
+            return None
+        moved = ((record, page),) if record else ()
+        if choice == "new":
+            page, record, beside = None, None, True
+            folder = folder_for(None, None)
+            if place:
+                ps.log(f"Bucket folder: {folder}")
+    elif ask and not confirm(f"  {question}", args.yes):
+        ps.log("Stopped. Nothing was published or changed.")
+        for hint in hints:
+            ps.log(hint)
+        return None
+    if page:
+        args.slug = page["slug"]
+
+    was = gal.earlier_slugs(gal.card(page)) if page else []
+    if page:
+        mine = records.by_page(site, page.get("id")) or record
+        was += [*mine["was"].split(), mine["slug"]] if mine else []
+        named = gal.label(gal.card(page))
+        # Named after the slug it was first published under, unless that was taken.
+        was += [named] if named and not mine else []
+    was = tuple(w for w in dict.fromkeys(was) if w != args.slug)
+    name = gal.pick_name(records, site, args.slug, page, record, folder if place else "", beside)
+    return Spot(page, folder, name, was, moved)
+
+
+def may_replace(page: dict, args, what: str) -> bool:
+    """Asked again, about a page that is not as it was when the summary was shown."""
+    if not gal.card(page):
+        refuse(page)
+        return False
+    if not ASK_TO_PUBLISH:
+        return True
+    show_plan("CHECK AGAIN", f"{args.site.rstrip('/')}/{page['slug']}/", page_now(page), [],
+              [(f"This page was {what} while the images were uploading", ())], [])
+    if confirm("  Update it anyway?", args.yes):
+        return True
+    ps.log("Stopped. The page was not changed. Images already uploaded are used again next time.")
+    return False
+
+
+def still_clear(client, spot: Spot, args) -> tuple[bool, Optional[dict]]:
+    """
+    Look again just before saving, since the uploads can take an hour. Returns
+    whether to go on, and the page to replace.
+    """
+    now = client.find_page(args.slug)
+    if spot.page and (not now or now.get("id") != spot.page.get("id")):
+        ps.log(f"Stopped. The page at /{args.slug}/ was renamed, deleted or replaced while the images "
+               "were uploading.")
+        ps.log("The gallery was not published. Run this again: images already uploaded are used again.")
+        return False, None
+    if now and not spot.page:
+        return may_replace(now, args, "created"), now
+    if now and now.get("updated_at") != spot.page.get("updated_at"):
+        return may_replace(now, args, "changed"), now
+    return True, now
+
+
+def note_left_behind(client, manifest: Manifest, store, site: str, place: str, page_id: str) -> None:
+    """After a publish: galleries gone from Ghost whose images are still in the bucket."""
+    try:
+        gone = gal.left_behind(client, manifest.galleries, store, site, place, page_id, ps.log)
+    except Exception as exc:        # the gallery is up; this is only a courtesy
+        tell(f"Could not check for deleted galleries: {str(exc).splitlines()[0][:160]}")
+        return
+    if gone:
+        import photo_scout_s3 as s3
+        each = ", ".join(f"{name} ({n:,} files, {s3.human_bytes(size)})" for name, n, size in gone)
+        tell(f"{len(gone)} deleted galler{'y still has' if len(gone) == 1 else 'ies still have'} "
+             f"files in your bucket: {each}. Run --list-galleries for details")
+
+
+def shared_with(client, folder: str, page_id: str) -> Optional[list[str]]:
+    """Other pages and posts that show images from this bucket folder, or None if unknown."""
+    try:
+        return [f"/{i.page['slug']}/" for i in gal.Search(client).using(folder)
+                if i.page["id"] != page_id]
+    except (GhostError, OSError) as exc:
+        ps.log(f"       {str(exc).splitlines()[0]}")
+        return None
+
+
+def reading_client(args, admin_key: str) -> Optional[GhostClient]:
+    """Ghost, for a run that only reads the site, or None, having said what is wrong."""
+    try:
+        ghost_jwt(admin_key)
+    except ValueError as exc:
+        ps.log(f"ERROR: {exc}")
+        ps.log("       Wanted: the ADMIN API key, shaped '<24-hex id>:<64-hex secret>'.")
+        return None
+    admin_url = (args.admin_url or args.site).rstrip("/")
+    if plaintext_endpoint(admin_url) and not args.insecure_http:
+        ps.log(f"ERROR: {admin_url} is plain http, and would carry the Admin API key "
+               "in the clear.")
+        ps.log("       Use https, or --insecure-http if the network is yours.")
+        return None
+    return GhostClient(admin_url, admin_key, user_agent=args.user_agent)
+
+
+def list_galleries(args, s3_dest) -> int:
+    """--list-galleries: from the records alone, or checked against Ghost and the bucket."""
+    path = Path(args.manifest).expanduser().resolve() if args.manifest else HERE / PUBLISH_DB
+    if not path.exists() and not args.site and not s3_dest:
+        ps.log(f"No galleries found: nothing has been published from here ({path}).")
+        return 0
+    client = store = None
+    place = ""
+    if args.site:
+        admin_key = args.key or os.environ.get("GHOST_ADMIN_KEY")
+        if not admin_key:
+            ps.log("NOTE: no Admin API key (--key or GHOST_ADMIN_KEY), so pages are not checked.")
+        else:
+            client = reading_client(args, admin_key)
+            if not client:
+                return 2
+    if s3_dest:
+        import photo_scout_s3 as s3
+        try:
+            store = s3.S3Store(*s3_dest, profile=args.s3_profile, endpoint=args.s3_endpoint,
+                               provider=args.s3_provider)
+        except s3.S3Error as exc:
+            ps.log(f"ERROR: {exc}")
+            return 2
+        ps.log(f"Looking in {store.describe}")
+        place = s3.destination_id(store.endpoint, *s3_dest, "")
+    manifest = Manifest(path)
+    try:
+        return gal.run_list(manifest.galleries, ps.log,
+                            gal.site_key(args.site) if args.site else None,
+                            gal.Search(client) if client else None, store, place,
+                            (lambda q: confirm(q, args.yes)) if args.yes or interactive() else None)
+    except (GhostError, gal.s3.S3Error) as exc:
+        ps.log(f"ERROR: {exc}")
+        return 1
+    finally:
+        manifest.conn.close()
+
+
 def register_hearts(args, items: list[dict]) -> bool:
     """
     Tell the heart service which photographs exist, and say whether it took them.
@@ -3811,8 +4571,7 @@ def register_hearts(args, items: list[dict]) -> bool:
     try:
         with open_signed(req, timeout=30) as resp:  # nosec B310
             out = json.loads(resp.read().decode())
-        ps.log(f"Hearts: {out.get('registered', 0)} photographs registered, "
-               f"{out.get('known_photos', '?')} known to the service")
+        ps.log(f"Hearts: {out.get('registered', 0):,} photographs registered")
         return True
     except urllib.error.HTTPError as exc:
         detail = exc.read()[:200].decode(errors="replace")
@@ -3843,19 +4602,9 @@ def run_ghost_cleanup(args) -> int:
         ps.log("ERROR: --ghost-cleanup list needs the Admin API key (--key or "
                "GHOST_ADMIN_KEY), to read the site's posts and pages.")
         return 2
-    try:
-        ghost_jwt(admin_key)
-    except ValueError as exc:
-        ps.log(f"ERROR: {exc}")
-        ps.log("       Wanted: the ADMIN API key, shaped '<24-hex id>:<64-hex secret>'.")
+    client = reading_client(args, admin_key)
+    if not client:
         return 2
-    admin_url = (args.admin_url or args.site).rstrip("/")
-    if plaintext_endpoint(admin_url) and not args.insecure_http:
-        ps.log(f"ERROR: {admin_url} is plain http, and would carry the Admin API key "
-               "in the clear.")
-        ps.log("       Use https, or --insecure-http if the network is yours.")
-        return 2
-    client = GhostClient(admin_url, admin_key, user_agent=args.user_agent)
     try:
         return gc.run_list(client, args.site.rstrip("/"), manifest_path, out_dir, ps.log)
     except GhostError as exc:
@@ -3864,6 +4613,18 @@ def run_ghost_cleanup(args) -> int:
 
 
 def main(argv=None) -> int:
+    opened: list[Manifest] = []
+    try:
+        return run(argv, opened)
+    finally:
+        # Python may otherwise leave the file open for a while, and Windows will
+        # not move or delete an open file.
+        for manifest in opened:
+            manifest.conn.close()
+
+
+def run(argv, opened: list[Manifest]) -> int:
+    """What main() does. opened collects the records it opens, for main() to close."""
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--site",
@@ -3951,6 +4712,16 @@ def main(argv=None) -> int:
                     help="Publish the gallery without tagging: no tag box under the "
                          "photographs, no Save tags or Load tags, and no tags in "
                          "the search box.")
+    ap.add_argument("--show-hidden", action="store_true",
+                    help="Include the photographs hidden with the hide box, along with the "
+                         "hide boxes, the Visible and Hidden buttons and a button to save "
+                         "your choices. Without it they are never published. Anyone who can "
+                         "open the page can see them, so it asks first. Photographs in a "
+                         f"{ps.HIDE_DIR_NAME} folder are never included.")
+    ap.add_argument("--all-photos", action="store_true",
+                    help="Publish every rating, not only TOP PICK and STRONG: adds the MAYBE "
+                         "and LOW photographs and a button for each. It asks first. "
+                         "Near-duplicates and hidden photographs are still left out.")
     ap.add_argument("--insecure-http", action="store_true",
                     help="Allow a plain http:// site or heart endpoint. Off by "
                          "default: it sends the Admin API key in the clear.")
@@ -4014,10 +4785,20 @@ def main(argv=None) -> int:
                          "to run on the server, which moves them out of Ghost's "
                          "content folder; 'forget' then drops them from the upload "
                          "record. Runs instead of publishing.")
+    ap.add_argument("--new-gallery", action="store_true",
+                    help="When the gallery that was at --slug has been renamed in Ghost: "
+                         "make a new, separate one at --slug, without asking. Without it, "
+                         "the run asks which you want.")
+    ap.add_argument("--list-galleries", action="store_true",
+                    help="List the galleries published from this computer, then stop. "
+                         "Needs nothing else. Add --site, with the Ghost key set, to see "
+                         "which are published, renamed or deleted; add --s3-upload to see "
+                         "what is in the bucket and what is unused. Deletes nothing.")
     ap.add_argument("--yes", "-y", action="store_true",
                     help="Answer yes to any question the run would stop to ask, such "
                          "as confirming --s3-delete, so it can run unattended, e.g. "
-                         "from a scheduled task. Use with caution.")
+                         "from a scheduled task. It never replaces a page Photo Scout "
+                         "did not make. Use with caution.")
     ap.add_argument("--dry-run", action="store_true",
                     help="Build everything and write the HTML locally, but upload "
                          "nothing and touch nothing in Ghost")
@@ -4034,7 +4815,7 @@ def main(argv=None) -> int:
     if args.ghost_cleanup not in (None, "list", "forget"):
         ap.error(f"argument --ghost-cleanup: invalid choice: {args.ghost_cleanup!r} "
                  "(choose from 'list', 'forget')")
-    if not args.site:
+    if not args.site and not args.list_galleries:
         ap.error("the following arguments are required: --site")
     for flag, value in (("--site", args.site), ("--admin-url", args.admin_url)):
         parts = urllib.parse.urlparse(value or "https://x")
@@ -4065,6 +4846,17 @@ def main(argv=None) -> int:
         ps.log("ERROR: --tiers only applies with --access tiers.")
         return 2
 
+    if args.list_galleries:
+        alongside = [f for f, v in (("--ghost-cleanup", args.ghost_cleanup),
+                                    ("--s3-check", args.s3_check), ("--s3-delete", args.s3_delete),
+                                    ("--new-gallery", args.new_gallery),
+                                    ("--hearts-register-only", args.hearts_register_only),
+                                    ("--dry-run", args.dry_run), ("--emit-html", args.emit_html))
+                     if v]
+        if alongside:
+            ps.log(f"ERROR: --list-galleries runs on its own, instead of publishing. "
+                   f"Leave out {', '.join(alongside)}.")
+            return 2
     if args.ghost_cleanup:
         alongside = [f for f, v in (("--s3-upload", args.s3_upload), ("--s3-check", args.s3_check),
                                     ("--s3-delete", args.s3_delete),
@@ -4105,7 +4897,7 @@ def main(argv=None) -> int:
         except ValueError as exc:
             ps.log(f"ERROR: --s3-upload {shown(args.s3_upload)!r}: {exc}.")
             return 2
-        if not args.s3_check and not s3.SLUG_RE.fullmatch(args.slug):
+        if not args.s3_check and not args.list_galleries and not s3.SLUG_RE.fullmatch(args.slug):
             ps.log(f"ERROR: --slug {shown(args.slug)!r} cannot name a bucket folder. "
                    "Use lower-case letters, digits and hyphens, as Ghost does.")
             return 2
@@ -4115,13 +4907,16 @@ def main(argv=None) -> int:
                    "bucket key's signatures in the clear.")
             ps.log("       Use https, or --insecure-http if the network is yours.")
             return 2
-        site_host = urllib.parse.urlparse(args.site).netloc.lower()
+        site_host = urllib.parse.urlparse(args.site or "").netloc.lower()
         img_host = urllib.parse.urlparse(args.s3_image_url or "").netloc.lower()
         if img_host and img_host != site_host:
             ps.log(f"WARNING: --s3-image-url is on {img_host}, not {site_host}. Ghost's "
                    "sign-in cookie only goes to")
             ps.log("         its own domain, so a members-only gallery's photographs "
                    "will not load from there.")
+
+    if args.list_galleries:
+        return list_galleries(args, s3_dest)
 
     if args.s3_check:
         try:
@@ -4219,15 +5014,34 @@ def main(argv=None) -> int:
             ps.log(f"WARNING: sending a credential in the clear to {where} "
                    "(--insecure-http)")
 
-    ps.log(f"Site:   {args.site}")
-    if admin_url != args.site.rstrip("/"):
-        ps.log(f"Admin:  {admin_url}")
+    ps.log(f"Site:   {args.site}"
+           + (f"  (Admin: {admin_url})" if admin_url != args.site.rstrip("/") else ""))
     ps.log(f"Output: {out_dir}")
     if args.dry_run:
         ps.log("DRY RUN - nothing will be uploaded or changed in Ghost")
 
+    if ps.from_older_version(out_dir):
+        ps.log("       Nothing was published.")
+        return 2
+
+    # One gallery showing two libraries would be a surprise, and a photograph in
+    # each with the same path within it would be taken for the same one.
+    if ps.mixed_libraries(out_dir):
+        ps.log("       Nothing was published. Score each into its own folder with "
+               "photo_scout.py --out,")
+        ps.log("       then publish with the same --out.")
+        return 2
+
+    hides: dict = {}
     try:
-        items = load_shortlist(scores, out_dir)
+        items = load_shortlist(scores, out_dir, hides=hides, all_photos=args.all_photos)
+    except ps.TagsUnreadable as exc:
+        ps.log(f"ERROR: {exc}.")
+        ps.log("       Nothing was published: without it, there's no telling which "
+               "photographs it hides.")
+        ps.log(f"       Put a good copy of {ps.TAGS_FILE} in {out_dir}, or remove it if you "
+               "don't use it.")
+        return 2
     except LibraryUnreachable as exc:
         for folder in exc.folders:
             ps.log(f"ERROR: the photo library {folder} can't be reached - is the drive "
@@ -4236,16 +5050,20 @@ def main(argv=None) -> int:
         ps.log("       photographs have been hidden, moved or deleted since the last scan.")
         ps.log("       Connect it and publish again.")
         return 2
+    held = hides["items"]
+    show_hidden = args.show_hidden
+    if show_hidden:
+        for i in held:
+            i["hidden"] = True
+        items = sorted(items + held, key=lambda i: -i["score"])
     if args.limit:
         items = items[: args.limit]
     if not items:
-        ps.log("Nothing to publish: no TOP PICK or STRONG photographs in the database.")
+        ps.log("Nothing to publish: no " + ("" if args.all_photos else "TOP PICK or STRONG ")
+               + "photographs in the database.")
         ps.log("If the library is fully scored, the bands may need fitting - "
                "run photo_scout.py --calibrate.")
         return 1
-
-    top = sum(1 for i in items if i["verdict"] == "TOP PICK")
-    ps.log(f"Publishing {len(items)} photographs ({top} top picks, {len(items)-top} strong)")
 
     # Fixing only the allowlist: no uploads, no Ghost call, no page rewritten.
     # Republishing an entire gallery to correct one list is heavy-handed, and
@@ -4261,6 +5079,10 @@ def main(argv=None) -> int:
         ps.log("Allowlist updated. The Ghost page was not touched.")
         return 0
 
+    # Hidden before, and not now.
+    back = [i for i in items if i["photo_id"] in hides["back"]]
+    plan = plan_for(args, items, len(held), back)
+
     manifest_path = Path(args.manifest).expanduser().resolve() if args.manifest \
         else HERE / PUBLISH_DB
     if manifest_path.parent == out_dir:
@@ -4268,18 +5090,15 @@ def main(argv=None) -> int:
         ps.log("         output directory, which `photo_scout.py --reset` deletes.")
         ps.log("         Losing it means re-uploading every image as a duplicate.")
     manifest = Manifest(manifest_path)
-    ps.log(f"Manifest: {manifest_path} ({manifest.count()} images already uploaded)")
+    opened.append(manifest)
     client = None if args.dry_run else GhostClient(admin_url, admin_key,
                                                    user_agent=args.user_agent)
 
     # Who may open it, settled before a single image is uploaded: a misspelled
     # tier should cost a second, not an upload run.
     tier_ids = []
-    if args.access and args.access != "public":
-        ps.log(f"Access: {ACCESS_LABELS[args.access]}"
-               + (f" ({shown(args.tiers)})" if args.access == "tiers" else ""))
     if args.access in ("paid", "tiers") and args.dry_run:
-        ps.log("        tiers are not checked in a dry run, which has no key")
+        ps.log("NOTE: tiers are not checked in a dry run.")
     elif args.access in ("paid", "tiers"):
         try:
             tiers = client.list_tiers()
@@ -4306,16 +5125,10 @@ def main(argv=None) -> int:
                 t.get("type") == "paid" and t.get("active", True) for t in tiers):
             ps.log("WARNING: this site has no active paid tier, so nobody can be a "
                    "paid member and nobody will be able to open the gallery.")
-    if args.access in ("members", "paid", "tiers"):
-        ps.log("        Members sign in through Ghost. If anyone may sign up on your "
-               "site, set it to")
-        ps.log("        invite-only (Settings -> Membership) for a gallery that is "
-               "actually private.")
-
-    gate_url = ""
+    site = gal.site_key(args.site)
+    store, place = None, ""
     if s3_dest:
         bucket, folder = s3_dest
-        store = None
         # A dry run sends nothing - except that --s3-delete list has to read the
         # bucket's listing to show anything, which changes nothing either.
         if not args.dry_run or args.s3_delete:
@@ -4325,20 +5138,49 @@ def main(argv=None) -> int:
             except s3.S3Error as exc:
                 ps.log(f"ERROR: {exc}")
                 return 2
+        place = s3.destination_id(store.endpoint if store else (args.s3_endpoint or ""),
+                                  bucket, folder, "")
+
+    # What is at this address already, before anything is uploaded. Reading the page
+    # changes nothing, so a dry run looks as well, if it has the key.
+    def upload(name: str) -> list[str]:
+        try:
+            sizes = upload_size(manifest, items, store, place + name if place else "",
+                                folder if s3_dest else "", name)
+        except Exception as exc:        # the upload itself will say what is wrong
+            ps.log(f"NOTE: could not work out what to upload: {str(exc).splitlines()[0][:160]}")
+            return []
+        return upload_lines(sizes, f"{bucket}/{s3.object_key(folder, name)[:-1]}" if s3_dest else "Ghost")
+
+    looker = client
+    if args.dry_run and admin_key and (args.insecure_http or not plaintext_endpoint(admin_url)):
+        looker = GhostClient(admin_url, admin_key, timeout=20, user_agent=args.user_agent)
+    try:
+        spot = find_spot(looker, manifest, args, site, place, plan, upload)
+    except (GhostError, OSError) as exc:
+        if not args.dry_run:
+            raise
+        ps.log(f"NOTE: could not check /{args.slug}/ in Ghost: {str(exc).splitlines()[0]}")
+        spot = find_spot(None, manifest, args, site, place, plan, upload, "Ghost did not answer")
+    if not spot:
+        return 1
+
+    gate_url = ""
+    if s3_dest:
+        if store:
             ps.log(f"Images: {store.describe}")
             warnings, note = store.lifecycle_warnings()
             for w in warnings:
                 ps.log(f"WARNING: {w}")
             if note:
                 ps.log(f"NOTE: {note}. Make sure no rule archives or expires this folder.")
-        endpoint = store.endpoint if store else (args.s3_endpoint or "")
-        dest = s3.destination_id(endpoint, bucket, folder, args.slug)
+        dest = place + spot.folder
         base = s3.image_base(args.s3_image_url)
-        gate_url = f"{base}/{args.slug}/_pass"
+        gate_url = f"{base}/{spot.folder}/_pass"
         where = "in the bucket"
         try:
             stats = publish_images_s3(store, manifest, items, dest=dest, folder=folder,
-                                      slug=args.slug, base=base, dry_run=args.dry_run)
+                                      slug=spot.folder, base=base, dry_run=args.dry_run)
         except s3.S3Error as exc:
             ps.log(f"ERROR: {exc}")
             ps.log("       Run with --s3-check to test the bucket and the Worker.")
@@ -4347,11 +5189,11 @@ def main(argv=None) -> int:
         where = "in Ghost"
         stats = publish_images(client, manifest, items, args.dry_run)
     if stats["would_upload"]:
-        ps.log(f"Images: {stats['would_upload']} would be uploaded, "
-               f"{stats['reused']} already {where}"
+        ps.log(f"Images: {stats['would_upload']:,} would be uploaded, "
+               f"{stats['reused']:,} already {where}"
                + (f", {stats['missing']} missing locally" if stats["missing"] else ""))
     else:
-        ps.log(f"Images: {stats['uploaded']} uploaded, {stats['reused']} already {where}"
+        ps.log(f"Images: {stats['uploaded']:,} uploaded, {stats['reused']:,} already {where}"
                + (f", {stats['missing']} missing locally" if stats["missing"] else ""))
     if stats["bytes"]:
         ps.log(f"        {stats['bytes']/1e6:.1f} MB transferred")
@@ -4380,9 +5222,9 @@ def main(argv=None) -> int:
                                  hearts_url=args.hearts_url or "",
                                  view=args.view,
                                  folder_outline=args.folder_outline,
-                                 gate_url=gate_url, gallery_slug=args.slug,
-                                 no_tags=args.no_tags)
-    ps.log(f"Gallery: {len(gallery)/1024:.0f} KB of markup")
+                                 gate_url=gate_url, gallery_slug=spot.folder,
+                                 no_tags=args.no_tags, show_hidden=show_hidden,
+                                 all_photos=args.all_photos, name=spot.name, was=spot.was)
 
     if args.emit_html or args.dry_run:
         # The local page always renders from the files on disk, so it must live
@@ -4401,7 +5243,8 @@ def main(argv=None) -> int:
                                            hearts_url=args.hearts_url or "",
                                            view=args.view,
                                            folder_outline=args.folder_outline,
-                                           no_tags=args.no_tags)
+                                           no_tags=args.no_tags, show_hidden=show_hidden,
+                                 all_photos=args.all_photos)
         dest.write_text(
             "<!doctype html><meta charset='utf-8'>"
             # Ghost's own theme supplies this on the published page. The
@@ -4418,7 +5261,7 @@ def main(argv=None) -> int:
     if args.dry_run:
         if s3_dest and args.s3_delete:
             try:
-                plan = removal_plan(s3, store, folder, args.slug, stats["keys"], "list")
+                plan = removal_plan(s3, store, folder, spot.folder, stats["keys"], "list")
             except s3.S3Error as exc:
                 ps.log(f"ERROR: {exc}")
                 return 2
@@ -4427,12 +5270,14 @@ def main(argv=None) -> int:
         return 0
 
     lexical = lexical_with_html_card(gallery)
-    existing = client.find_page(args.slug)
+    go_on, existing = still_clear(client, spot, args)
+    if not go_on:
+        return 1
     if existing:
         was = existing.get("visibility") or "public"
         page = client.update_page(existing, page_title, lexical, args.status,
                                   args.description, access_fields(args.access, tier_ids))
-        ps.log(f"Updated existing page /{page['slug']}/ ({page['status']})")
+        done = "UPDATED"
     else:
         was = None
         # A new page is public unless --access says otherwise - sent explicitly,
@@ -4441,27 +5286,63 @@ def main(argv=None) -> int:
         page = client.create_page(args.slug, page_title, lexical, args.status,
                                   args.description,
                                   access_fields(args.access or "public", tier_ids))
-        ps.log(f"Created page /{page['slug']}/ ({page['status']})")
+        done = "CREATED"
     now = page.get("visibility") or args.access or was or "public"
-    if was and not args.access:
-        ps.log(f"Access: {ACCESS_LABELS.get(now, now)} (unchanged; --access changes it)")
-    elif was and was != now:
-        ps.log(f"Access: {ACCESS_LABELS.get(now, now)} (was {ACCESS_LABELS.get(was, was)})")
-    else:
-        ps.log(f"Access: {ACCESS_LABELS.get(now, now)}")
 
-    ps.log(f"View: {args.site.rstrip('/')}/{page['slug']}/")
+    for record, there in spot.moved:
+        manifest.galleries.moved(record, there)
+    manifest.galleries.save(site, page, images="bucket" if s3_dest else "ghost",
+                            dest=place + spot.folder if s3_dest else "", access=now, was=spot.was)
+
+    show()
+    show(f"  {done}   {args.site.rstrip('/')}/{page['slug']}/", "done")
+    show()
+    show(f"    {state(len(items), page['status'], now)}"
+         + (f" (was {OPEN_TO.get(was, 'limited access')})" if was and was != now else ""))
     if page["status"] == "draft":
-        ps.log("      (draft - publish it from Ghost admin when you're happy)")
+        show("    Publish it from Ghost admin when you're happy with it")
+    show()
+    if done == "CREATED" and page["slug"] != args.slug:
+        tell(f"Ghost changed the address from /{args.slug}/, which something else uses", "!")
+
+    # Bringing a photograph back counts as confirmed only once the page is up.
+    confirmed = ({p for i in back for p in hides["back"][i["photo_id"]]}
+                 if page["status"] == "published" else set())
+    ps.save_hide_record(out_dir, hides["hidden"], hides["returned"] - confirmed)
+
+    # The images Ghost holds outlive the page. A bucket's are covered below.
+    left = 0 if show_hidden else sum(1 for pid in (i["photo_id"] for i in held)
+               if manifest.get(pid, "thumb") or manifest.get(pid, "preview"))
+    if left:
+        tell(f"{left:,} hidden photo(s) were uploaded to Ghost earlier. They are off the page, but their "
+             "images still open by direct link. On a self-hosted Ghost, --ghost-cleanup list shows how "
+             "to clear them", "!")
+
+    if show_hidden:
+        after_show_hidden(len(held), out_dir, bool(s3_dest), args.no_tags)
 
     # Only now, with the page saved, is it safe to say what it no longer uses.
     if s3_dest:
+        rc = 0
         try:
-            plan = removal_plan(s3, store, folder, args.slug, stats["keys"], args.s3_delete)
-            return run_removal(store, plan, args.s3_delete, args.yes, dry_run=False)
+            others = shared_with(client, spot.folder, page["id"]) \
+                if args.s3_delete in ("soft", "delete", "force") else []
+            if others is None:
+                ps.log("ERROR: the gallery is published, but nothing was deleted: the site's other "
+                       "pages could not be")
+                ps.log("       checked for images from this folder.")
+                rc = 1
+            elif others:
+                ps.log(f"Delete: nothing was deleted, because {', '.join(others)} also uses images "
+                       f"from {bucket}/{s3.object_key(folder, spot.folder)}")
+            else:
+                plan = removal_plan(s3, store, folder, spot.folder, stats["keys"], args.s3_delete)
+                rc = run_removal(store, plan, args.s3_delete, args.yes, dry_run=False)
         except s3.S3Error as exc:
             ps.log(f"ERROR: the gallery is published, but --s3-delete failed: {exc}")
             return 1
+        note_left_behind(client, manifest, store, site, place, page["id"])
+        return rc
     return 0
 
 

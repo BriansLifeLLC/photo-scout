@@ -19,8 +19,8 @@ you can sort and cull by:
                   distractor tier that drags down snapshots/test frames.
 
 Then checks for faults the models are soft on: missed focus or motion blur,
-judged on the sharpest parts of the frame, and blown highlights or crushed
-blacks.
+judged by how wide the cleanest edges in the frame are, and blown highlights or
+crushed blacks.
 
 Video is handled in the SAME pass as stills: clips are sampled with ffmpeg, each
 frame is scored exactly like a photograph (minus a handicap for compression and
@@ -51,17 +51,18 @@ Usage
   # All output lands beside this script by default. Override with --out:
   python photo_scout.py --root /path/to/photos --out ./_photo_scout
 
-  # Whole library, photos and video together (resumable - Ctrl+C any time)
-  python photo_scout.py --root /path/to/photos
+  # Whole library, photos and video together (resumable - Ctrl+C any time).
+  # --root is only needed the first time: the output folder remembers its library
+  python photo_scout.py
 
   # Stills only
-  python photo_scout.py --root /path/to/photos --no-video
+  python photo_scout.py --no-video
 
   # Rebuild the master report from what has already been scored, without scoring more
-  python photo_scout.py --root /path/to/photos --report-only
+  python photo_scout.py --report-only
 
   # Only the top picks and strong photographs, in a report of their own
-  python photo_scout.py --root /path/to/photos --report-only --strong-top
+  python photo_scout.py --report-only --strong-top
 
   # Windows paths work the same way, quoted:  --root "D:\\Photos"
 
@@ -302,54 +303,50 @@ AESTHETIC_RANGE_MUSIQ = (3.7, 5.6)
 # 5 is a good default: it collapses bracketed exposures and burst frames while
 # keeping genuinely different compositions apart.
 PHASH_HAMMING_THRESHOLD = 5
+# Two frames of one shoot may differ by this much instead if they were taken
+# within NEAR_DUP_MINUTES of each other: a burst drifts as the train comes closer.
+PHASH_HAMMING_BURST = 8
+NEAR_DUP_MINUTES = 10
 
-# Sharpness floor, on the sharpest parts of the frame (see sharpness_map()).
-# Below it, even the best-focused detail in the photograph is soft - usually a
-# missed focus or a blurred exposure. A sharp subject against a soft background,
-# or a clean sky, does not trip it. Applied as a score penalty, not a hard
-# reject, so you can still review them.
-BLUR_SHARP_FLOOR = 0.25
-BLUR_PENALTY = 10.0  # points subtracted from the composite
-# Just above the floor, a photograph is often a little soft but sometimes fine,
-# so it loses fewer points.
-BLUR_SOFT_FLOOR = 0.28
+# Blur is judged by edge width: how many pixels the cleanest edges take to go from
+# dark to light, in whichever direction they are widest (see edge_widths()). It is
+# measured on a BLUR_SIZE canvas; a smaller one hides slight blur. About 0.5 for a
+# crisp photograph. A score penalty, not a hard reject, so you can still review what
+# it flags. Set on 335 hand-labeled photographs.
+BLUR_SIZE = 1600           # px, longest side; smaller images are measured as they are
+BLUR_STRONG = 1.10         # wider than this: "looks soft or out of focus"
+BLUR_PENALTY = 10.0        # points subtracted from the composite
+BLUR_SLIGHT = 0.89         # wider than this, a photograph is a little soft
 BLUR_SOFT_PENALTY = 5.0
 
-# Straight-line blur - camera shake, a moving car - keeps detail across the
-# movement, so the sharpest regions can still read sharp. The motion measure
-# (see sharpness_map()) compares how much detail each direction loses; a high
-# value with a not-clearly-sharp frame suggests motion. Camera settings, where
-# the file has them, move the bar: slower than 1 / (35mm focal length) makes
-# shake likely, much faster makes it unlikely. Exposures of MOTION_TRIPOD_S or
-# longer are taken to be on a tripod, so long exposures are judged without them.
-MOTION_MIN = 0.40          # motion measure needed, without camera settings
-MOTION_MIN_SLOW = 0.30     # ... when slower than 1 / focal length
-MOTION_FAST_SHARE = 0.25   # faster than a quarter of 1 / focal length: no note
-MOTION_SHARP_MAX = 0.40    # only frames whose sharpest regions read below this
-MOTION_TRIPOD_S = 1.0
+# Straight-line blur - camera shake, a moving car - smears the edges that lie
+# across the movement and leaves the rest crisper. When the widest direction is
+# this many times the narrowest, blur is put down to motion, unless the camera
+# recorded a shutter much faster than 1 / (35mm focal length).
+MOTION_UNEVEN = 1.3
+MOTION_FAST_SHARE = 0.25   # faster than a quarter of 1 / focal length: not motion
 MOTION_PENALTY = 5.0
+
+# At this exposure and longer - silky water, light trails, streaking clouds - blur
+# is usually a choice, so it is noted but costs no points.
+LONG_EXPOSURE_S = 1.0
 
 # Faults worth naming on the card, as (wording, test, points off). Kept in one
 # place because the score, the note and the report's highlighting all need to
-# agree on which photographs trip which flag. A photograph not yet measured for
-# sharpness (None), or with no edges to judge (SHARP_UNJUDGED), is never called
-# soft.
+# agree on which photographs trip which flag. A photograph with no edges to judge
+# is never called soft.
 #
 # The blur rules exclude one another, so a soft photograph loses points once.
 DEFECT_RULES = (
-    ("looks soft or out of focus",
-     lambda m: m.sharp is not None and 0 <= m.sharp < BLUR_SHARP_FLOOR, BLUR_PENALTY),
-    ("possible camera shake",
-     lambda m: motion_suspected(m) and m.shutter_ratio is not None, MOTION_PENALTY),
-    ("possible motion blur",
-     lambda m: motion_suspected(m) and m.shutter_ratio is None, MOTION_PENALTY),
-    ("may be slightly soft",
-     lambda m: (m.sharp is not None and BLUR_SHARP_FLOOR <= m.sharp < BLUR_SOFT_FLOOR
-                and not motion_suspected(m)), BLUR_SOFT_PENALTY),
+    ("looks soft or out of focus", lambda m: blur_fault(m) == "soft", BLUR_PENALTY),
+    ("possible camera shake", lambda m: blur_fault(m) == "shake", MOTION_PENALTY),
+    ("possible motion blur", lambda m: blur_fault(m) == "motion", MOTION_PENALTY),
+    ("may be slightly soft", lambda m: blur_fault(m) == "slight", BLUR_SOFT_PENALTY),
     ("highlights are blown", lambda m: m.hi > 0.12, 6.0),
     ("large crushed-black areas", lambda m: m.lo > 0.35, 4.0),
 )
 DEFECT_TEXTS = tuple(t for t, _, _ in DEFECT_RULES)
+BLUR_TEXTS = DEFECT_TEXTS[:4]
 
 # Separates the facts on a card's feedback line. The report splits on it to pick
 # the defect out for highlighting, so it must not appear inside a fact.
@@ -370,6 +367,7 @@ PRIMARY_PROMPTS = [
     ("a dramatic sunset over a vast salt flat or lake",                     "sunset over open water or salt flat"),
     ("a long exposure night photograph of the milky way over desert terrain", "night sky over desert"),
     ("a moody atmospheric landscape with dramatic storm clouds",            "moody storm-light landscape"),
+    ("a scenic photograph of a beach or rugged ocean coastline",            "beach or coastline"),
 ]
 
 # SECONDARY subjects: worth flagging when strong, but not the main target. Scored
@@ -378,14 +376,24 @@ PRIMARY_PROMPTS = [
 SECONDARY_PROMPTS = [
     ("a striking architectural photograph with strong geometry",        "strong architectural geometry"),
     ("an evocative environmental portrait of a person",                 "an environmental portrait"),
-    ("a wildlife photograph of an animal in natural habitat",           "wildlife in habitat"),
+    # Names some animals on purpose: "an animal in natural habitat" also matched
+    # people, blimps and bottles standing alone in a landscape.
+    ("a wildlife photograph of a deer, bird or other wild animal",      "wildlife"),
     ("a botanical macro photograph of a flower with beautiful light",   "a botanical macro"),
     ("an intimate close up of tree bark texture and natural detail",    "an intimate nature detail"),
     ("a fine art black and white photograph with strong tonal contrast", "high-contrast black and white"),
     ("an abstract photograph of natural patterns and textures",         "an abstract natural texture"),
     ("a nostalgic photograph of americana roadside infrastructure",     "roadside americana"),
+    ("an automotive photograph of a car or truck",                      "a vehicle"),
+    ("an event photograph of a crowd at a festival, parade or concert", "an event or crowd"),
 ]
 SECONDARY_DISCOUNT = 0.80  # secondary matches score at 80% of a primary match
+
+# Below this subject score the distractors below outweigh the subjects above, so
+# the closest subject is only a weak guess and the card says "No clear subject"
+# instead of naming it. Changes the wording only, never the score, and takes
+# effect on the next run of any kind. 0 always names the closest subject.
+SUBJECT_LABEL_MIN = 50.0
 
 # DISTRACTORS: things that should NOT surface at all. Their similarity competes
 # with the targets, so a snapshot scores low on subject.
@@ -405,7 +413,7 @@ VERDICT_BANDS = [
     (78.0, "TOP PICK"),
     (66.0, "STRONG"),
     (54.0, "MAYBE"),
-    (0.0, "PASS"),
+    (0.0, "LOW"),
 ]
 SHORTLIST_VERDICTS = ("TOP PICK", "STRONG")     # shortlist.csv, --strong-top and Ghost
 
@@ -449,6 +457,16 @@ DEFAULT_OUT_DIR = SCRIPT_DIR / OUTPUT_DIRNAME
 # Tags you type into the report are hand-authored data, not derived output, so
 # they live in their own file and --reset preserves them.
 TAGS_FILE = "tags.json"
+# The list of photographs hidden with the hide box, inside tags.json. Every other
+# key in that file is a full path, so the two cannot be confused.
+HIDDEN_KEY = "hidden_photos"
+# Which photographs tags.json hid last time, so that a tags.json which would
+# bring some back is noticed. Kept by --reset along with tags.json.
+HIDDEN_FILE = "hidden_photos.json"
+# What the save button on a Ghost page made with --show-hidden downloads. A browser adds ' (1)' to a
+# second copy, so anything of this shape is taken. Renamed once it has been used.
+WEB_HIDES_GLOB = "psc-web-hidden*.json"
+WEB_HIDES_DONE = ".done"
 TAG_MAX_LEN = 40
 # Alphanumerics, space, underscore, hyphen. Nothing else is allowed through, in
 # the browser or here. That restriction is also what makes tags safe to render:
@@ -456,7 +474,7 @@ TAG_MAX_LEN = 40
 TAG_ALLOWED_RE = re.compile(r"[^A-Za-z0-9 _-]")
 THUMB_SIZE = 400                  # long edge, px, for the review contact sheet
 SCORING_SIZE = 512                # long edge fed to CLIP (it downsamples further)
-DETAIL_SIZE = 1024                # long edge for MUSIQ and the sharpness check
+DETAIL_SIZE = 1024                # long edge for MUSIQ
 
 # --- Practical size floor ---------------------------------------------------
 # This tool judges photographs and video stills. A real library always contains
@@ -861,7 +879,7 @@ def verdict_for(score: float) -> str:
     for threshold, label in VERDICT_BANDS:
         if score >= threshold:
             return label
-    return "PASS"
+    return "LOW"
 
 
 def hamming64(a: int, b: int) -> int:
@@ -982,49 +1000,44 @@ def _exif_shot(img) -> tuple[Optional[float], Optional[float]]:
 
 @dataclass
 class Measures:
-    """What DEFECT_RULES test. shutter_ratio is exposure x 35mm focal length."""
-    sharp: Optional[float]
+    """What DEFECT_RULES test."""
+    edge: Optional[float]                 # edge width in the widest direction, px
     hi: float
     lo: float
-    motion: Optional[float] = None
+    uneven: Optional[float] = None        # widest direction / narrowest
     exposure_s: Optional[float] = None
-    shutter_ratio: Optional[float] = None
+    focal_35mm: Optional[float] = None
 
 
-def measures(sharpness, clip_hi, clip_lo, motion=None, exposure_s=None,
-             focal_35mm=None) -> Measures:
-    ratio = exposure_s * focal_35mm if exposure_s and focal_35mm else None
-    return Measures(sharpness, clip_hi, clip_lo, motion, exposure_s, ratio)
+def blur_fault(m: Measures) -> Optional[str]:
+    """'soft', 'shake', 'motion', 'slight' or None. At most one, so blur costs points once."""
+    if m.edge is None or m.edge <= BLUR_SLIGHT:
+        return None
+    shutter = m.exposure_s * m.focal_35mm if m.exposure_s and m.focal_35mm else None
+    uneven = m.uneven or 1
+    if m.edge / uneven > BLUR_STRONG:
+        return "soft"   # whichever way you look
+    if uneven > MOTION_UNEVEN and (shutter is None or shutter >= MOTION_FAST_SHARE):
+        # Nobody handholds a long exposure, so shake is not the likely cause there.
+        return "shake" if shutter is not None and not is_long_exposure(m.exposure_s) else "motion"
+    return "soft" if m.edge > BLUR_STRONG else "slight"
 
 
-def motion_suspected(m: Measures) -> bool:
-    """Directional blur on a frame that is not clearly sharp (see MOTION_MIN)."""
-    if m.motion is None or m.sharp is None or not BLUR_SHARP_FLOOR <= m.sharp < MOTION_SHARP_MAX:
-        return False
-    bar = MOTION_MIN
-    if m.shutter_ratio is not None and (m.exposure_s or 0) < MOTION_TRIPOD_S:
-        if m.shutter_ratio > 1:
-            bar = MOTION_MIN_SLOW
-        elif m.shutter_ratio < MOTION_FAST_SHARE:
-            return False
-    return m.motion >= bar
+def is_long_exposure(exposure_s: Optional[float]) -> bool:
+    return (exposure_s or 0) >= LONG_EXPOSURE_S
 
 
-def defects(sharpness: Optional[float], clip_hi: float, clip_lo: float,
-            motion: Optional[float] = None, exposure_s: Optional[float] = None,
+def defects(edge: Optional[float], clip_hi: float, clip_lo: float,
+            uneven: Optional[float] = None, exposure_s: Optional[float] = None,
             focal_35mm: Optional[float] = None) -> list[str]:
     """Which quality flags a photograph trips, in order of seriousness."""
-    m = measures(sharpness, clip_hi, clip_lo, motion, exposure_s, focal_35mm)
+    m = Measures(edge, clip_hi, clip_lo, uneven, exposure_s, focal_35mm)
     return [t for t, test, _ in DEFECT_RULES if test(m)]
 
 
 def shutter_text(exposure_s: float, focal_35mm: float) -> str:
     """'1/15 s at 200 mm' - the settings behind a camera-shake note."""
-    if exposure_s < 1:
-        speed = f"1/{round(1 / exposure_s)} s"
-    else:
-        speed = f"{exposure_s:g} s"
-    return f"{speed} at {focal_35mm:.0f} mm"
+    return f"1/{round(1 / exposure_s)} s at {focal_35mm:.0f} mm"
 
 
 def split_note(note: Optional[str]) -> tuple[str, str]:
@@ -1184,6 +1197,11 @@ def probe_video_size(path: Path) -> Optional[tuple[int, int]]:
         return None
 
 
+def _demosaic(raw) -> Image.Image:
+    return Image.fromarray(raw.postprocess(use_camera_wb=True, half_size=True,
+                                           no_auto_bright=False, output_bps=8))
+
+
 def load_image(path: Path, max_edge: int = SCORING_SIZE) -> Image.Image:
     """
     Return a downscaled RGB PIL image for `path`.
@@ -1194,12 +1212,17 @@ def load_image(path: Path, max_edge: int = SCORING_SIZE) -> Image.Image:
     image is resized to 512px for scoring. If no usable preview exists we fall
     back to a half-resolution demosaic.
 
+    A preview smaller than BLUR_SIZE is fine for everything except judging
+    blur - some editors store a small, heavily compressed one - so the demosaic
+    is then carried along for that, as info["psc_blur"].
+
     The original file is opened read-only and never written to.
     """
     suffix = path.suffix.lower()
 
     taken = None
     shot = (None, None)
+    for_blur = None
     if suffix in RAW_EXTENSIONS:
         import rawpy  # imported lazily so non-RAW users don't need libraw
 
@@ -1221,13 +1244,12 @@ def load_image(path: Path, max_edge: int = SCORING_SIZE) -> Image.Image:
 
             # Reject previews too small to score reliably, and re-demosaic instead.
             if img is None or max(img.size) < 512:
-                rgb = raw.postprocess(
-                    use_camera_wb=True,
-                    half_size=True,
-                    no_auto_bright=False,
-                    output_bps=8,
-                )
-                img = Image.fromarray(rgb)
+                img = _demosaic(raw)
+            elif max(img.size) < BLUR_SIZE:
+                try:
+                    for_blur = _demosaic(raw)
+                except rawpy.LibRawError:
+                    pass   # the preview will do
     else:
         img = open_image(path)
         img.load()
@@ -1255,6 +1277,7 @@ def load_image(path: Path, max_edge: int = SCORING_SIZE) -> Image.Image:
     img.info["psc_taken"] = taken
     img.info["psc_shot"] = shot
     img.info["psc_native"] = native
+    img.info["psc_blur"] = for_blur
     return img
 
 
@@ -1531,6 +1554,8 @@ def sharpness_variance(img: Image.Image) -> float:
     masquerading as focus. Callers already hand this a normalized canvas (see
     _score_one); the resize here squares it up and guarantees the invariant
     even if some future caller forgets.
+
+    See Pech-Pacheco et al. (2000) in docs/references.bib.
     """
     g = np.asarray(img.convert("L").resize((512, 512), Image.BILINEAR), dtype=np.float32)
     # 3x3 Laplacian kernel applied by slicing (avoids a scipy/cv2 dependency)
@@ -1542,12 +1567,11 @@ def sharpness_variance(img: Image.Image) -> float:
     return float(lap.var())
 
 
-SHARP_TILE = 32            # px, on the DETAIL_SIZE canvas
-SHARP_FLAT_ABS = 0.0015    # coarse gradient (0-1 scale) below which a tile is flat
-SHARP_FLAT_REL = 0.3       # ... or below this share of the frame's busiest tiles
-SHARP_TOP_SHARE = 0.05     # the sharpest 5% of textured tiles decide
-SHARP_UNJUDGED = -1.0      # stored when a frame has no edges to judge
-SHARP_MIN_TEXTURED = 0.03  # under this share of textured tiles there is too little to judge
+EDGE_MIN_STEPS = (0.12, 0.06, 0.03)   # Sobel gradient an edge must reach; fainter ones
+                                      # are used in directions with too few strong ones
+EDGE_MIN_COUNT = 150       # edge pixels needed in a direction
+EDGE_PROBE = 1.5           # px, the known blur each edge is compared against
+EDGE_CLEANEST = 0.10       # the cleanest 10% of edges decide
 
 
 def _gaussian_blur(g: np.ndarray, sigma: float) -> np.ndarray:
@@ -1560,64 +1584,60 @@ def _gaussian_blur(g: np.ndarray, sigma: float) -> np.ndarray:
     return sum(k[i] * rows[i:i + h] for i in range(2 * r + 1))
 
 
-def _tile_means(m: np.ndarray, t: int) -> np.ndarray:
-    h, w = (m.shape[0] // t) * t, (m.shape[1] // t) * t
-    return m[:h, :w].reshape(h // t, t, w // t, t).mean(axis=(1, 3))
+def _sobel(a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Horizontal and vertical gradients."""
+    p = np.pad(a, 1, mode="edge")
+    rows = p[:-2] + 2 * p[1:-1] + p[2:]
+    cols = p[:, :-2] + 2 * p[:, 1:-1] + p[:, 2:]
+    return rows[:, 2:] - rows[:, :-2], cols[2:] - cols[:-2]
 
 
-def _directional_energy(g: np.ndarray) -> np.ndarray:
-    """|derivative| along 0, 45, 90 and 135 degrees, shape (4, H-2, W-2)."""
-    return np.stack([np.abs(g[1:-1, 2:] - g[1:-1, :-2]) / 2,
-                     np.abs(g[2:, 2:] - g[:-2, :-2]) / (2 * np.sqrt(2)),
-                     np.abs(g[2:, 1:-1] - g[:-2, 1:-1]) / 2,
-                     np.abs(g[2:, :-2] - g[:-2, 2:]) / (2 * np.sqrt(2))])
-
-
-def sharpness_map(img: Image.Image) -> tuple[Optional[float], Optional[float]]:
+def edge_widths(img: Image.Image) -> tuple[Optional[float], Optional[float]]:
     """
-    (sharpest regions, motion measure); either is None when there is nothing
-    to judge.
+    (edge width in the widest direction, in pixels; how many times the narrowest
+    that is). Both None when there are too few edges to judge.
 
-    Sharpest regions: each 32px tile is blurred slightly and the detail it loses
-    is measured: sharp edges lose a lot, edges that were already soft lose
-    little. The ratio ignores contrast, so a dim night scene is judged like a
-    bright one. Flat tiles - clear sky, still water, a dark background - carry
-    no edges and are left out, and only the sharpest few tiles count, so a sharp
-    subject against a soft background reads as sharp. A frame that is almost
-    all flat (under SHARP_MIN_TEXTURED) is not judged at all.
+    An edge is a place where brightness changes faster than on either side of it.
+    Blurring it by a known amount flattens a narrow edge a lot and a wide one
+    hardly at all, and the ratio gives the width it already had. Only the cleanest
+    edges count, so a sharp subject against a soft background reads as sharp, and
+    their number does not matter, so a bare silhouette is judged as fairly as a
+    busy street. Contrast cancels out too, for dim night scenes. Measured in four
+    directions, because motion widens only the edges lying across it.
 
-    Motion measure, about 0-1: on those sharpest tiles, how unevenly the four
-    directions lose detail. Motion blur leaves detail across the movement but
-    not along it, so one direction has little left to lose. Natural scenes are
-    somewhat uneven too, which is why it is only used on frames that are not
-    clearly sharp.
-
-    Expects the DETAIL_SIZE canvas; anything larger is brought down to it.
+    Working out the width from a known blur is the approach of Zhuo and Sim,
+    "Defocus map estimation from a single image" (2011). See docs/references.bib.
     """
     g = img.convert("L")
-    if max(g.size) > DETAIL_SIZE:
-        g = g.copy()
-        g.thumbnail((DETAIL_SIZE, DETAIL_SIZE), Image.LANCZOS)
+    g.thumbnail((BLUR_SIZE, BLUR_SIZE), Image.LANCZOS)
     a = np.asarray(g, dtype=np.float32) / 255.0
-    if min(a.shape) < SHARP_TILE + 2:
+    m = 8   # px, clear of the frame's own border
+    if min(a.shape) < 4 * m:
         return None, None
-    fine = np.stack([_tile_means(d, SHARP_TILE) for d in _directional_energy(a)])
-    soft = np.stack([_tile_means(d, SHARP_TILE)
-                     for d in _directional_energy(_gaussian_blur(a, 1.0))])
-    coarse = _tile_means(_directional_energy(_gaussian_blur(a, 2.0)).mean(0), SHARP_TILE)
-    floor = max(SHARP_FLAT_ABS, SHARP_FLAT_REL * float(np.quantile(coarse, 0.95)))
-    textured = coarse > floor
-    if textured.sum() < 3 or textured.mean() < SHARP_MIN_TEXTURED:
-        return None, None
-    f1, f2 = fine.mean(0), soft.mean(0)
-    lost = 1.0 - f2 / np.maximum(f1, 1e-6)
-    ranked = np.sort(lost[textured])[::-1]
-    k = max(3, int(np.ceil(SHARP_TOP_SHARE * ranked.size)))
-    sharp = float(ranked[:k].mean())
-    top = textured & (lost >= ranked[k - 1])
-    by_dir = 1.0 - soft[:, top].sum(1) / np.maximum(fine[:, top].sum(1), 1e-9)
-    motion = float((by_dir.max() - by_dir.min()) / max(float(by_dir.max()), 1e-6))
-    return sharp, motion
+    gx, gy = _sobel(_gaussian_blur(a, 1.0))
+    mag = np.hypot(gx, gy)
+    way = np.round(np.arctan2(gy, gx) / (np.pi / 4)).astype(int)[m:-m, m:-m] % 4
+    here = mag[m:-m, m:-m]
+    h, w = mag.shape
+    edge = np.zeros(here.shape, bool)
+    for k, (dy, dx) in enumerate(((0, 1), (1, 1), (1, 0), (1, -1))):
+        ahead = mag[m + dy:h - m + dy, m + dx:w - m + dx]
+        behind = mag[m - dy:h - m - dy, m - dx:w - m - dx]
+        edge |= (way == k) & (here >= ahead) & (here > behind)
+    edge &= here >= EDGE_MIN_STEPS[-1]
+    before = np.hypot(*_sobel(a))[m:-m, m:-m][edge]
+    after = np.hypot(*_sobel(_gaussian_blur(a, EDGE_PROBE)))[m:-m, m:-m][edge]
+    ratio = before / np.maximum(after, 1e-6)
+    width = EDGE_PROBE / np.sqrt(np.maximum(ratio ** 2 - 1.0, 0.02))
+    way, step = way[edge], here[edge]
+    dirs = []
+    for k in range(4):
+        for least in EDGE_MIN_STEPS:
+            some = width[(way == k) & (step >= least)]
+            if some.size >= EDGE_MIN_COUNT:
+                dirs.append(float(np.quantile(some, EDGE_CLEANEST)))
+                break
+    return (max(dirs), max(dirs) / min(dirs)) if dirs else (None, None)
 
 
 def clipping_fraction(img: Image.Image) -> tuple[float, float]:
@@ -1632,6 +1652,8 @@ def perceptual_hash(img: Image.Image) -> int:
     64-bit difference hash. Resize to 9x8 grayscale, then emit one bit per
     horizontal neighbor comparison. Robust to exposure shifts and light crops,
     which is exactly what we want for collapsing bracketed and burst frames.
+
+    Neal Krawetz's dHash, from "Kind of Like That" (2013). See docs/references.bib.
     """
     g = np.asarray(img.convert("L").resize((9, 8), Image.LANCZOS), dtype=np.int16)
     bits = (g[:, 1:] > g[:, :-1]).flatten()
@@ -1951,8 +1973,8 @@ class PhotoResult:
     subject_label: str = ""
     subject_tier: str = ""
     sharpness: float = 0.0
-    sharp_regions: Optional[float] = None
-    motion_aniso: Optional[float] = None
+    edge_width: Optional[float] = None     # None: no edges to judge
+    edge_uneven: Optional[float] = None
     exposure_s: Optional[float] = None     # from the camera, where recorded
     focal_35mm: Optional[float] = None
     clip_hi: float = 0.0
@@ -1986,10 +2008,11 @@ def compose(res: PhotoResult) -> None:
         aes = laion
     score = (1.0 - WEIGHT_SUBJECT_CLIP) * aes + WEIGHT_SUBJECT_CLIP * res.subject_score
 
-    problems = defects(res.sharp_regions, res.clip_hi, res.clip_lo,
-                       res.motion_aniso, res.exposure_s, res.focal_35mm)
+    problems = defects(res.edge_width, res.clip_hi, res.clip_lo,
+                       res.edge_uneven, res.exposure_s, res.focal_35mm)
+    long_exposure = is_long_exposure(res.exposure_s)
     for text, _, penalty in DEFECT_RULES:
-        if text in problems:
+        if text in problems and not (long_exposure and text in BLUR_TEXTS):
             score -= penalty
     if res.source_type == "video_frame":
         score -= VIDEO_FRAME_PENALTY
@@ -2003,12 +2026,15 @@ def compose(res: PhotoResult) -> None:
     # Nothing else: the verdict is already in the badge, the composite in the
     # number beside it, and a frame's timestamp in the VIDEO badge, so restating
     # them here just made every card read the same as every other one.
-    label = res.subject_label or "no clear subject"
+    label = res.subject_label if res.subject_score >= SUBJECT_LABEL_MIN else ""
+    label = label or "no clear subject"
     bits = [f"Aesthetic {aes:.0f}", label[0].upper() + label[1:]]
     if problems:
         flag = problems[0]
         if flag == "possible camera shake":
             flag += f" ({shutter_text(res.exposure_s, res.focal_35mm)})"
+        elif long_exposure and flag in BLUR_TEXTS:
+            flag += f" ({res.exposure_s:.3g} s exposure)"
         bits.append(flag)
     res.note = NOTE_SEP.join(bits)
 
@@ -2063,31 +2089,190 @@ def sanitize_tag(raw: str) -> str:
     return cleaned[:TAG_MAX_LEN].strip(" -_").strip()
 
 
-def load_tags(out_dir: Path) -> dict:
-    """
-    Read tags.json: {"<absolute photo path>": ["Lake Photos", "Sunset"], ...}
+class TagsUnreadable(Exception):
+    """tags.json is there but cannot be read, so what it hides is unknown."""
 
-    Unreadable or malformed content is reported and ignored rather than raised -
-    losing a report build over a stray comma in a hand-edited file would be a
-    poor trade. Tags are de-duplicated case-insensitively, keeping the first
-    spelling seen.
-    """
+
+def read_tags_file(out_dir: Path) -> dict:
+    """tags.json as it stands, {} if there is none. Raises TagsUnreadable."""
     path = out_dir / TAGS_FILE
     if not path.exists():
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        log(f"Could not read {TAGS_FILE} ({exc}) - continuing without tags. "
-            f"The file has been left alone.")
-        return {}
+        raise TagsUnreadable(f"Could not read {TAGS_FILE} ({exc})") from exc
     if not isinstance(raw, dict):
-        log(f"{TAGS_FILE} is not a JSON object - ignoring it.")
+        raise TagsUnreadable(f"{TAGS_FILE} is not a JSON object")
+    if not isinstance(raw.get(HIDDEN_KEY, []), list):
+        raise TagsUnreadable(f"The {HIDDEN_KEY} list in {TAGS_FILE} is damaged")
+    return raw
+
+
+def hide_keys(raw: dict) -> set[str]:
+    """The photographs ticked to hide, from what read_tags_file() returned."""
+    return {p for p in raw.get(HIDDEN_KEY, []) if isinstance(p, str)}
+
+
+def photo_id_for(rel_path: str) -> str:
+    """
+    Stable 16-hex-character public identifier for a photograph.
+
+    Normalized to forward slashes and lower case so a Windows-scored library and
+    a Linux-scored one produce identical ids for the same photograph.
+    """
+    norm = rel_path.replace("\\", "/").strip("/").lower()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def import_web_hides(out_dir: Path, rows) -> None:
+    """
+    Take in what was hidden and unhidden on a Ghost page (--show-hidden).
+
+    A published page knows its photographs only by an id, so that no path is
+    published; rows turns those back into paths. The result goes into tags.json,
+    where everything else looks. Raises TagsUnreadable rather than write over a
+    tags.json it cannot read.
+    """
+    found = sorted((f for f in out_dir.glob(WEB_HIDES_GLOB) if f.is_file()),
+                   key=lambda f: f.stat().st_mtime)
+    if not found:
+        return
+    by_id = {photo_id_for(r["rel_path"] or r["filename"] or r["path"]): r["path"] for r in rows}
+    raw = read_tags_file(out_dir)
+    keys, unhidden = hide_keys(raw), load_unhidden(out_dir)
+    used = []
+    for f in found:
+        try:
+            said = json.loads(f.read_text(encoding="utf-8"))
+            hide, show = ([str(i) for i in said[k]] for k in ("hidden", "unhidden"))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f"WARNING:   could not read {f.name} ({exc!r}), so what it hides is NOT "
+                f"hidden. Save it from the Ghost page again.")
+            continue
+        on = {by_id[i] for i in hide if i in by_id}
+        off = with_near_duplicates(rows, {by_id[i] for i in show if i in by_id})
+        keys = (keys - off) | (on - with_near_duplicates(rows, keys - off))
+        unhidden = (unhidden | off) - with_near_duplicates(rows, on)
+        used.append(f)
+        log(f"From Ghost: {f.name}: {len(on)} photograph(s) hidden, "
+            f"{sum(1 for i in show if i in by_id)} shown again. Saved in {TAGS_FILE}.")
+        lost = sum(1 for i in hide + show if i not in by_id)
+        if lost:
+            log(f"           {lost} more are no longer in the library where they were.")
+    if not used:
+        return
+    raw[HIDDEN_KEY] = sorted(keys)
+    # Written beside it and swapped in, so a crash cannot leave half a file.
+    fresh = out_dir / (TAGS_FILE + ".new")
+    fresh.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(fresh, out_dir / TAGS_FILE)
+    hidden, returned = load_hide_record(out_dir)
+    save_hide_record(out_dir, hidden, returned, unhidden)
+    for f in used:
+        try:
+            os.replace(f, f.with_name(f.name + WEB_HIDES_DONE))
+        except OSError as exc:
+            log(f"WARNING:   {f.name} has been used but could not be renamed ({exc}). Move it "
+                f"away, or it will be applied again on the next run.")
+
+
+def with_near_duplicates(rows, keys: set[str]) -> set[str]:
+    """
+    The paths of these photographs and of all their near-duplicates.
+
+    The whole group goes: otherwise hiding the best frame of a burst would only
+    put the next one in its place.
+    """
+    def group(r):
+        return r["dup_of"] or r["path"]
+    groups = {group(r) for r in rows
+              if r["path"] in keys or split_virtual_path(r["path"])[0] in keys}
+    return {r["path"] for r in rows if group(r) in groups}
+
+
+def load_hide_record(out_dir: Path) -> tuple[set[str], set[str]]:
+    """
+    (hidden, returned): what was hidden last time, near-duplicates included, and
+    what was hidden before that but no longer is, and has not been confirmed for
+    publishing.
+    """
+    try:
+        raw = json.loads((out_dir / HIDDEN_FILE).read_text(encoding="utf-8"))
+        return ({str(p) for p in raw["hidden"]}, {str(p) for p in raw["returned"]})
+    except FileNotFoundError:
+        return set(), set()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log(f"Could not read {HIDDEN_FILE} ({exc}) - can't tell whether photographs "
+            f"hidden earlier are coming back.")
+        return set(), set()
+
+
+def load_unhidden(out_dir: Path) -> set[str]:
+    """What was unhidden on a Ghost page, so that the reports let go of it too."""
+    try:
+        return set(json.loads((out_dir / HIDDEN_FILE).read_text(encoding="utf-8"))["unhidden"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+
+
+def save_hide_record(out_dir: Path, hidden: set[str], returned: set[str],
+                     unhidden: Optional[set[str]] = None) -> None:
+    """unhidden is kept as it was if not given, less what has been hidden again."""
+    path = out_dir / HIDDEN_FILE
+    if unhidden is None:
+        unhidden = load_unhidden(out_dir) - hidden
+    if not (hidden or returned or unhidden or path.exists()):
+        return                          # nobody has hidden anything
+    path.write_text(json.dumps({"hidden": sorted(hidden), "returned": sorted(returned),
+                                "unhidden": sorted(unhidden)}, indent=2), encoding="utf-8")
+
+
+def current_hide_keys(out_dir: Path) -> set[str]:
+    """What tags.json hides now. A broken file must not bring anything back, so
+    then it is what was hidden last time."""
+    try:
+        return hide_keys(read_tags_file(out_dir))
+    except TagsUnreadable:
+        return load_hide_record(out_dir)[0]
+
+
+def note_moved(keys: set[str]) -> None:
+    """Say so when a hidden photograph has moved: its tag does not follow it."""
+    gone = 0
+    for k in keys:
+        real = Path(split_virtual_path(k)[0])
+        try:
+            # Only while its drive is there: unplugged is not the same as moved.
+            gone += bool(real.anchor) and Path(real.anchor).exists() and not real.exists()
+        except OSError:
+            pass
+    if gone:
+        log(f"Note:      {gone} hidden photograph(s) in {TAGS_FILE} are no longer "
+            f"where they were. If you moved or renamed them, hide them again: it "
+            f"goes by the old location.")
+
+
+def load_tags(out_dir: Path) -> dict:
+    """
+    Read the tags in tags.json: {"<absolute photo path>": ["Lake Photos", ...], ...}
+
+    Unreadable or malformed content is reported and ignored rather than raised -
+    losing a report build over a stray comma in a hand-edited file would be a
+    poor trade. Tags are de-duplicated case-insensitively, keeping the first
+    spelling seen.
+    """
+    try:
+        raw = read_tags_file(out_dir)
+    except TagsUnreadable as exc:
+        log(f"{exc} - continuing without tags. The file has been left alone.")
         return {}
 
     out: dict = {}
     dropped = 0
     for key, values in raw.items():
+        if key == HIDDEN_KEY:
+            continue
         if not isinstance(key, str) or not isinstance(values, (list, tuple)):
             dropped += 1
             continue
@@ -2123,14 +2308,15 @@ def apply_calibration(cal: dict) -> None:
         if key not in CALIBRATABLE:
             continue
         if key == "VERDICT_BANDS":
-            g[key] = [(float(t), str(l)) for t, l in value]
+            # Only the cutoffs come from the file; the names are the script's.
+            g[key] = [(float(t), name) for (t, _), (_, name) in zip(value, SHIPPED[key])]
         elif key.startswith("AESTHETIC_RANGE_"):
             g[key] = (float(value[0]), float(value[1]))
         else:
             g[key] = float(value)
 
 
-def load_calibration(out_dir: Path) -> Optional[dict]:
+def load_calibration(out_dir: Path, quiet: bool = False) -> Optional[dict]:
     """Apply this library's calibration, or the script's own values if it has none."""
     path = out_dir / CALIBRATION_FILE
     apply_calibration(SHIPPED)
@@ -2143,9 +2329,10 @@ def load_calibration(out_dir: Path) -> Optional[dict]:
         return None
     apply_calibration(cal)
     ar, mr = AESTHETIC_RANGE_LAION, AESTHETIC_RANGE_MUSIQ
-    log(f"Using calibration from {path.name}: LAION {ar[0]:.2f}-{ar[1]:.2f}, "
-        f"MUSIQ {mr[0]:.2f}-{mr[1]:.2f}, "
-        f"bands {[f'{t:.0f}' for t, _ in VERDICT_BANDS[:-1]]}")
+    if not quiet:
+        log(f"Using calibration from {path.name}: LAION {ar[0]:.2f}-{ar[1]:.2f}, "
+            f"MUSIQ {mr[0]:.2f}-{mr[1]:.2f}, "
+            f"bands {[f'{t:.0f}' for t, _ in VERDICT_BANDS[:-1]]}")
     return cal
 
 
@@ -2157,8 +2344,8 @@ def result_from_row(row) -> PhotoResult:
         laion_raw=row["laion_raw"], musiq_raw=row["musiq_raw"],
         subject_score=row["subject_score"] or 0.0,
         subject_label=row["subject_label"] or "", subject_tier=row["subject_tier"] or "",
-        sharpness=row["sharpness"] or 0.0, sharp_regions=row["sharp_regions"],
-        motion_aniso=row["motion_aniso"], exposure_s=row["exposure_s"],
+        sharpness=row["sharpness"] or 0.0,
+        edge_width=row["edge_width"], edge_uneven=row["edge_uneven"], exposure_s=row["exposure_s"],
         focal_35mm=row["focal_35mm"],
         clip_hi=row["clip_hi"] or 0.0, clip_lo=row["clip_lo"] or 0.0,
         taken_at=row["taken_at"],
@@ -2188,7 +2375,7 @@ def run_regrade(cache: "Cache", quiet: bool = False) -> int:
 
 
 # What share of your keepers should land in each band. Top 5% become TOP PICK,
-# the next 15% STRONG, the next 30% MAYBE, the bottom half PASS.
+# the next 15% STRONG, the next 30% MAYBE, the bottom half LOW.
 BAND_QUANTILES = [(0.95, "TOP PICK"), (0.80, "STRONG"), (0.50, "MAYBE")]
 
 # Smallest range --calibrate will ever produce, on the models' ~1-10 scale.
@@ -2256,7 +2443,7 @@ def run_calibrate(cache: "Cache", out_dir: Path) -> Optional[dict]:
     apply_calibration(cal)
     composites = sorted(_composite_only(result_from_row(r)) for r in rows)
     bands = [[float(percentile(composites, q)), label] for q, label in BAND_QUANTILES]
-    bands.append([0.0, "PASS"])
+    bands.append([0.0, "LOW"])
     # Guard against ties collapsing two bands into one.
     for i in range(len(bands) - 2, -1, -1):
         if bands[i][0] <= bands[i + 1][0]:
@@ -2287,7 +2474,7 @@ def run_calibrate(cache: "Cache", out_dir: Path) -> Optional[dict]:
             "",
             "VERDICT_BANDS: the composite score at which each verdict starts,",
             "  set by proportion - roughly the top 5% TOP PICK, next 15% STRONG,",
-            "  next 30% MAYBE, the rest PASS.",
+            "  next 30% MAYBE, the rest LOW.",
             "",
             "_keepers_at_calibration: how many photographs were scored when this",
             "  was fitted. A later run re-fits once the pool has moved by more",
@@ -2364,8 +2551,8 @@ CREATE TABLE IF NOT EXISTS photos (
     subject_label TEXT,
     subject_tier  TEXT,
     sharpness     REAL,
-    sharp_regions REAL,
-    motion_aniso  REAL,
+    edge_width    REAL,
+    edge_uneven   REAL,
     exposure_s    REAL,
     focal_35mm    REAL,
     clip_hi       REAL,
@@ -2430,31 +2617,32 @@ class Cache:
             """INSERT INTO photos
                (path, rel_path, folder, filename, mtime, size, phash, laion_raw,
                 musiq_raw, subject_score, subject_label, subject_tier, sharpness,
-                sharp_regions, clip_hi, clip_lo, composite, verdict, note, dup_of, error,
+                clip_hi, clip_lo, composite, verdict, note, dup_of, error,
                 scored_at, source_type, source_video, timestamp_s, extracted_path,
-                taken_at, width, height, motion_aniso, exposure_s, focal_35mm)
+                taken_at, width, height, edge_width, edge_uneven, exposure_s, focal_35mm)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(path) DO UPDATE SET
                  mtime=excluded.mtime, size=excluded.size, phash=excluded.phash,
                  laion_raw=excluded.laion_raw, musiq_raw=excluded.musiq_raw,
                  subject_score=excluded.subject_score, subject_label=excluded.subject_label,
                  subject_tier=excluded.subject_tier, sharpness=excluded.sharpness,
-                 sharp_regions=excluded.sharp_regions,
                  clip_hi=excluded.clip_hi, clip_lo=excluded.clip_lo,
                  composite=excluded.composite, verdict=excluded.verdict, note=excluded.note,
                  dup_of=excluded.dup_of, error=excluded.error, scored_at=excluded.scored_at,
                  source_type=excluded.source_type, source_video=excluded.source_video,
                  timestamp_s=excluded.timestamp_s, taken_at=excluded.taken_at,
                  width=excluded.width, height=excluded.height,
-                 motion_aniso=excluded.motion_aniso, exposure_s=excluded.exposure_s,
+                 edge_width=excluded.edge_width, edge_uneven=excluded.edge_uneven,
+                 exposure_s=excluded.exposure_s,
                  focal_35mm=excluded.focal_35mm
             """,
             (r.path, r.rel_path, r.folder, r.filename, r.mtime, r.size, f"{r.phash:016x}",
              r.laion_raw, r.musiq_raw, r.subject_score, r.subject_label, r.subject_tier,
-             r.sharpness, r.sharp_regions, r.clip_hi, r.clip_lo, r.composite, r.verdict, r.note,
+             r.sharpness, r.clip_hi, r.clip_lo, r.composite, r.verdict, r.note,
              r.dup_of, r.error, time.time(),
              r.source_type, r.source_video, r.timestamp_s, r.extracted_path,
-             r.taken_at, r.width, r.height, r.motion_aniso, r.exposure_s, r.focal_35mm),
+             r.taken_at, r.width, r.height, r.edge_width, r.edge_uneven,
+             r.exposure_s, r.focal_35mm),
         )
 
     def forget(self, path: str) -> int:
@@ -2634,8 +2822,9 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     """
     Run every measurement on one decoded image and write its derivatives.
 
-    `img` arrives at PREVIEW_SIZE so the lightbox has something worth looking at.
-    CLIP scores a SCORING_SIZE copy; MUSIQ and the sharpness check read a
+    `img` arrives at PREVIEW_SIZE or more, so the lightbox has something worth
+    looking at and slight blur is still visible to edge_widths().
+    CLIP scores a SCORING_SIZE copy; MUSIQ reads a
     DETAIL_SIZE one. Both are made here, so every measurement is the same with
     or without previews.
     """
@@ -2687,25 +2876,20 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     detail = detail_canvas(img)
     res.phash = perceptual_hash(scoring)
     res.sharpness = sharpness_variance(scoring)
-    res.sharp_regions, res.motion_aniso = measure_sharp_map(detail)
+    raw = img.info.get("psc_blur")
+    res.edge_width, res.edge_uneven = edge_widths(img if raw is None else raw)
     res.clip_hi, res.clip_lo = clipping_fraction(scoring)
     res.__dict__.update(scorer.score(scoring, detail))
     compose(res)
 
 
 def detail_canvas(img: Image.Image) -> Image.Image:
-    """The image at exactly DETAIL_SIZE on its long side, for MUSIQ and sharpness."""
+    """The image at exactly DETAIL_SIZE on its long side, for MUSIQ."""
     if max(img.size) == DETAIL_SIZE:
         return img
     f = DETAIL_SIZE / float(max(img.size))
     return img.resize((max(1, round(img.width * f)), max(1, round(img.height * f))),
                       Image.LANCZOS)
-
-
-def measure_sharp_map(detail: Image.Image) -> tuple[float, float]:
-    """sharpness_map() as stored: SHARP_UNJUDGED for both when there is nothing to judge."""
-    v, motion = sharpness_map(detail)
-    return (SHARP_UNJUDGED, SHARP_UNJUDGED) if v is None else (v, motion)
 
 
 def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
@@ -2890,7 +3074,7 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
             size=st.st_size,
         )
         try:
-            img = load_image(p, PREVIEW_SIZE if not args.no_previews else DETAIL_SIZE)
+            img = load_image(p, max(PREVIEW_SIZE, BLUR_SIZE))
             # Backstop for the formats read_dimensions() cannot measure without
             # decoding - RAW, in practice. Reaching this is close to unheard of,
             # but a decoded size is authoritative and costs nothing to check.
@@ -2981,24 +3165,13 @@ def run_extraction(cache: Cache, out_dir: Path, fmt: str = VIDEO_EXTRACT_FORMAT)
     return written
 
 
-def run_dedup(cache: Cache, root: Optional[Path] = None,
-              min_edge: int = MIN_IMAGE_EDGE) -> int:
+def near_duplicate_groups(rows: list[tuple[str, int, float]]) -> list[list[tuple[str, float]]]:
     """
-    Group near-identical frames and keep only the highest-scoring one as the
-    representative. Duplicates stay in the database (flagged) so nothing is
-    hidden from you permanently - they're just filtered out of the main report.
+    (path, hash, score) rows as chains of look-alikes, best score first.
 
-    Worked out afresh each time, and, given the library, from the photographs a
-    report can show: one that has been deleted or hidden must not go on standing
-    for the ones still there.
+    Chained: A like B and B like C puts A with C, however little they have in
+    common. split_chain() sorts out which of them really belong together.
     """
-    cache.clear_dups()
-    rows = cache.hashes_for_dedup()
-    if root is not None:
-        here = {r["path"] for r in filter_hidden(cache.all_rows(), root, min_edge, quiet=True)}
-        rows = [r for r in rows if r[0] in here]
-    log(f"Deduplicating {len(rows)} scored images (hamming <= {PHASH_HAMMING_THRESHOLD})")
-
     # Banded LSH so we don't do N^2 comparisons on 3500+ images.
     #
     # Split each 64-bit hash into BANDS equal slices. If two hashes differ by at
@@ -3049,16 +3222,82 @@ def run_dedup(cache: Cache, root: Optional[Path] = None,
                     parent.setdefault(pb, pb)
                     union(pa, pb)
 
-    groups: dict[str, list[tuple[str, float]]] = {}
+    found: dict[str, list[tuple[str, float]]] = {}
     score_by_path = {p: c for p, _, c in rows}
     for path in parent:
-        groups.setdefault(find(path), []).append((path, score_by_path.get(path, 0.0)))
+        found.setdefault(find(path), []).append((path, score_by_path.get(path, 0.0)))
+    return [sorted(m, key=lambda x: x[1], reverse=True) for m in found.values()]
 
+
+def capture_time(taken_at: Optional[str]) -> Optional[datetime]:
+    try:
+        return datetime.strptime(taken_at or "", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def split_chain(chain: list[tuple[str, float]], hashes: dict[str, int],
+                about: dict[str, tuple[str, Optional[datetime]]]) -> list[list[tuple[str, float]]]:
+    """
+    One chain of look-alikes as groups that each match their own best photograph.
+
+    The hash sees only the broad pattern of light, so a sunset over one lake
+    matches a sunset over another, and chains of them once joined 413
+    photographs from a dozen shoots. So a photograph belongs with a better one
+    only if it matches that one itself, and
+      * they are from the same shoot (top-level folder), or
+      * they are the same exposure filed twice, such as an edited copy: taken at
+        the same second or, where a date is missing, with identical hashes.
+    """
+    def same(a: str, b: str) -> bool:
+        apart = hamming64(hashes[a], hashes[b])
+        (shoot_a, time_a), (shoot_b, time_b) = about[a], about[b]
+        if shoot_a != shoot_b:
+            if time_a and time_b:
+                return time_a == time_b and apart <= PHASH_HAMMING_THRESHOLD
+            return apart == 0
+        return apart <= PHASH_HAMMING_THRESHOLD or bool(
+            apart <= PHASH_HAMMING_BURST and time_a and time_b
+            and abs((time_a - time_b).total_seconds()) <= NEAR_DUP_MINUTES * 60)
+
+    groups: list[list[tuple[str, float]]] = []
+    for member in chain:                        # best first
+        for g in groups:
+            if same(member[0], g[0][0]):
+                g.append(member)
+                break
+        else:
+            groups.append([member])
+    return groups
+
+
+def run_dedup(cache: Cache, root: Optional[Path] = None,
+              min_edge: int = MIN_IMAGE_EDGE) -> int:
+    """
+    Group near-identical frames and keep only the highest-scoring one as the
+    representative. Duplicates stay in the database (flagged) so nothing is
+    hidden from you permanently - they're just filtered out of the main report.
+
+    Worked out afresh each time, and, given the library, from the photographs a
+    report can show: one that has been deleted or hidden must not go on standing
+    for the ones still there.
+    """
+    cache.clear_dups()
+    rows = cache.hashes_for_dedup()
+    if root is not None:
+        here = {r["path"] for r in filter_hidden(cache.all_rows(), root, min_edge, quiet=True)}
+        rows = [r for r in rows if r[0] in here]
+    log(f"Deduplicating {len(rows)} scored images (hamming <= {PHASH_HAMMING_THRESHOLD})")
+
+    hashes = {p: h for p, h, _ in rows}
+    about = {r["path"]: (top_folder(r["folder"]), capture_time(r["taken_at"]))
+             for r in cache.all_rows()}
+    groups = [g for chain in near_duplicate_groups(rows)
+              for g in split_chain(chain, hashes, about)]
     dup_count = 0
-    for members in groups.values():
+    for members in groups:
         if len(members) < 2:
             continue
-        members.sort(key=lambda m: m[1], reverse=True)
         keeper = members[0][0]
         for path, _ in members[1:]:
             cache.set_dup(path, keeper)
@@ -3106,8 +3345,8 @@ def write_csv(rows, dest: Path, tags: Optional[dict] = None) -> None:
     cols = ["verdict", "composite", "folder", "filename", "taken_at", "note", "source_type",
             "width", "height",
             "timestamp_s", "extracted_path", "subject_tier", "subject_label",
-            "laion_raw", "musiq_raw", "sharpness", "sharp_regions", "motion_aniso",
-            "exposure_s", "focal_35mm", "dup_of", "path",
+            "laion_raw", "musiq_raw", "sharpness", "edge_width",
+            "edge_uneven", "exposure_s", "focal_35mm", "dup_of", "path",
             "source_video", "error"]
     tags = tags or {}
 
@@ -3182,7 +3421,7 @@ HTML_TEMPLATE = r"""<!doctype html>
  .TOP-PICK { background:#1e5f3f; color:#8ff0bd; }
  .STRONG   { background:#1f4a63; color:#9fd8f5; }
  .MAYBE    { background:#5a4a1c; color:#f0d79a; }
- .PASS     { background:#3a3a3a; color:#a5a5a5; }
+ .LOW      { background:#3a3a3a; color:#a5a5a5; }
  .VIDEO    { background:#4a2a5c; color:#dcb0f5; margin-right:5px; }
  .note { color:#b6b6b6; font-size:12.5px; margin:6px 0 8px; }
  /* A named fault is the one part of the line that is not on every card, so it
@@ -3191,8 +3430,13 @@ HTML_TEMPLATE = r"""<!doctype html>
  /* Two muted lines, split by how long each field can get. The folder is
     unbounded free text, so it takes a line to itself and truncates. The facts
     below it wrap rather than clip, so none of them can be cut off. */
- .folder { color:#858585; font-size:11.5px; margin-bottom:2px;
-   white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+ .folder { color:#7fc4ff; font-size:11.5px; margin-bottom:2px;
+   white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+   /* A button, since it opens the folder in the page. As wide as its text and
+      no wider, so the empty end of the line is not a link. */
+   display:block; max-width:100%; min-height:24px; padding:0; border:0;
+   background:none; text-align:left; }
+ .folder:hover { text-decoration:underline; }
  /* tabular-nums lines the figures up down a column of cards. */
  .specs { color:#858585; font-size:11px; margin-bottom:6px; line-height:1.45;
    font-variant-numeric:tabular-nums; }
@@ -3250,6 +3494,22 @@ HTML_TEMPLATE = r"""<!doctype html>
  #tagmenu .none { color:#8a8a8a; cursor:default; }
  #tagmenu .none:hover { background:transparent; }
  .dup { opacity:.45; }
+ .links .hide { display:inline-flex; align-items:center; gap:5px; min-height:24px;
+   vertical-align:middle;
+   color:#b6b6b6; font-size:12px; cursor:pointer; }
+ .links .hidebox { margin:0; }
+ /* A hidden photograph, while the Hidden button is on. */
+ .card.hid { border-color:#7a4a4a; }
+ .card.hid .shot { opacity:.45; }
+ /* With only the hidden ones showing every card is one, so nothing needs marking,
+    and near-duplicates are all listed whatever the checkbox says. */
+ .only-hidden .card { opacity:1; border-color:#2c2c2c; }
+ .only-hidden .card .shot { opacity:1; }
+ .only-hidden .card .name::before { display:none !important; }
+ .only-hidden #duplabel { display:none !important; }
+ .card.hid .name::before { content:"HIDDEN"; display:inline-block; font-size:10px;
+   letter-spacing:.06em; font-weight:700; padding:1px 7px; margin-right:6px;
+   border-radius:99px; background:#5c2a2a; color:#f5b8b8; }
  .hidden { display:none !important; }
  footer { padding:24px; color:#858585; font-size:12px; text-align:center; }
  footer a { color:#9a9a9a; text-decoration:none; border-bottom:1px solid #3a3a3a; }
@@ -3336,16 +3596,21 @@ HTML_TEMPLATE = r"""<!doctype html>
     The same index the published gallery opens on. Tiles are shaped like
     folders: a tab up on the left, then the body, with the covers inset so a
     margin of the folder's own card shows around them. */
- #views { display:inline-flex; }
- #views button { border-radius:0; margin:0; }
- #views button:first-child { border-radius:6px 0 0 6px; }
+ #views, #shows { display:inline-flex; }
+ #views button, #shows button { border-radius:0; margin:0; }
+ #views button:first-child, #shows button:first-child { border-radius:6px 0 0 6px; }
  /* The two share an edge by overlapping it rather than dropping one border, so
     whichever is active can sit on top and show its outline all the way round. */
- #views button:last-child { border-radius:0 6px 6px 0; margin-left:-1px; }
+ #views button + button, #shows button + button { margin-left:-1px; }
+ #views button:last-child, #shows button:last-child { border-radius:0 6px 6px 0; }
  /* Manila when active, matching the folder tiles, so the view switch reads as
     a different kind of control from the rating filters' green beside it. */
  #views button.on { position:relative; z-index:1; background:#54452a;
    border-color:#b09468; color:#f5e9d0; }
+ /* Which photographs, rather than how they are laid out: two switches, each on
+    or off by itself, so they are a color of their own. */
+ #shows button.on { position:relative; z-index:1; background:#23435c;
+   border-color:#5a8fb5; color:#dcedf9; }
  /* The folder picker says nothing in the folder view: on the index the tiles
     ARE the folders, and inside one you are already in a folder. It comes back
     in All photos, which is the only place it can narrow anything, and your
@@ -3470,8 +3735,15 @@ HTML_TEMPLATE = r"""<!doctype html>
    /* Rows, in order: the rating bands; the view switch with the
       near-duplicates box and the zoom beside it; the folder picker (All photos
       only); sort and Photos/video; search; Save and Load tags. */
-   #views, .controls label, #zoom { order:1; }
+   #views, #shows, .controls label, #zoom { order:1; }
    #folder { order:2; }
+   /* Visible and Hidden take the near-duplicates box's place on that row, and
+      it moves down beside the folder picker, so no row is added there. */
+   .has-hidden #duplabel { order:2; }
+   .has-hidden #folder { flex:1 1 50%; min-width:0; }
+   /* No picker in the folder view: the box takes the row, or sort and
+      Photos/video would be split up to fill it. */
+   .has-hidden.view-folders #duplabel { flex-basis:100%; }
    #sort, #kind { order:3; }
    #searchbox, #savetags, #loadtags { order:4; }
    /* Sort and Photos/video share a row, each taking half. A long choice is
@@ -3491,7 +3763,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       <button type="button" data-view="folders">Folders</button>
       <button type="button" data-view="all">All photos</button>
     </span>
-    <select id="folder" aria-label="Folder" style="margin-left:10px;max-width:340px">__FOLDER_OPTIONS__</select>
+__SHOWS__    <select id="folder" aria-label="Folder" style="margin-left:10px;max-width:340px">__FOLDER_OPTIONS__</select>
     <select id="sort" title="Sort order" aria-label="Sort order">
       <option value="score-desc">Score, highest first</option>
       <option value="score-asc">Score, lowest first</option>
@@ -3507,7 +3779,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       <option value="photo">Photos only</option>
       <option value="video">Video frames only</option>
     </select>
-    <label><input type="checkbox" id="dups"> show near-duplicates</label>
+    <label id="duplabel"><input type="checkbox" id="dups"> show near-duplicates</label>
     <span id="zoom">
       <button id="smaller" type="button" aria-label="Smaller thumbnails"
               title="Smaller thumbnails, more per row">&minus;</button>
@@ -3520,7 +3792,7 @@ HTML_TEMPLATE = r"""<!doctype html>
              placeholder="filter by folder, filename or tag">
       <div id="tagmenu"></div>
     </div>
-    <button id="savetags" title="Download a copy of your tags">
+    <button id="savetags" title="Download a copy of your tags__AND_HIDES__">
       Save tags</button>
     <button id="loadtags" title="Load tags from a file you saved">Load tags</button>
   </div>
@@ -3614,7 +3886,7 @@ __CARDS__
  const N = SRC.length;
  const F_VERDICT = [], F_DUP = [], F_KIND = [], F_TOP = [], F_GROUP = [],
        F_SEARCH = [], F_DATE = [], F_SCORE = [], F_NAME = [], F_FOLDER = [],
-       F_THUMB = [], F_KEY = [];
+       F_THUMB = [], F_KEY = [], F_DUPGROUP = [];
  SRC.forEach((c, i) => {
    const d = c.dataset;
    d.idx = i;
@@ -3623,6 +3895,7 @@ __CARDS__
    F_DATE.push(d.date || ''); F_SCORE.push(parseFloat(d.sortscore) || 0);
    F_NAME.push(d.name || ''); F_FOLDER.push(d.folder || '');
    F_THUMB.push(d.thumb || ''); F_KEY.push(d.tagkey);
+   F_DUPGROUP.push(d.dupgroup || '');
  });
  // 1 where the photograph passes the current filters.
  const MATCH = new Uint8Array(N);
@@ -3725,6 +3998,39 @@ __CARDS__
    }
  } catch (e) { /* private mode or file:// storage disabled - stay in memory */ }
 
+ // ==== hidden photographs ====================================================
+ // The paths ticked to hide. Kept beside the tags, and saved in the same file.
+ const HIDES = new Set();
+ const HIDDEN_KEY = '__HIDDEN_KEY__', HIDES_AT = STORE_KEY + '_hidden';
+ try { for (const k of JSON.parse(localStorage.getItem(HIDES_AT) || '[]')) HIDES.add(k); }
+ catch (e) {}
+ // A report made with --omit-hidden: no boxes, no Hidden button, and none of the
+ // hidden photographs in the file. What this browser has ticked since is left
+ // showing, because anybody else opening the file would see it.
+ const OMIT = __OMIT__;
+ // What tags.json hides, written into the page so that a report opened in
+ // another browser, or the shortlist report, hides the same photographs. Applied
+ // once for each change to that list, so a photograph unhidden here stays
+ // unhidden until a new tags.json says otherwise. Those not in this report are
+ // kept as well, or saving from it would bring them back.
+ const FILE_HIDES = __FILE_HIDES__;
+ // And what was unhidden on a Ghost page, let go of here once as well.
+ const FILE_SHOWS = __FILE_SHOWS__;
+ (function applyFileHides() {
+   if (OMIT) return;
+   const mark = JSON.stringify([FILE_HIDES, FILE_SHOWS]), at = STORE_KEY + '_filehides';
+   let last = '[[],[]]';
+   try { last = localStorage.getItem(at) || last; } catch (e) {}
+   if (last === mark) return;
+   const shown = new Set(JSON.parse(last)[1]);
+   FILE_SHOWS.forEach(k => { if (!shown.has(k)) HIDES.delete(k); });
+   FILE_HIDES.forEach(k => HIDES.add(k));
+   try {
+     localStorage.setItem(HIDES_AT, JSON.stringify([...HIDES]));
+     localStorage.setItem(at, mark);
+   } catch (e) {}
+ })();
+
  let storageWorks = true, dirty = false;
  const saveBtn = document.getElementById('savetags');
  function markDirty() {
@@ -3736,7 +4042,10 @@ __CARDS__
    // harmless in memory but would otherwise litter localStorage and a saved
    // tags.json with one empty entry per photograph in the library.
    for (const k of Object.keys(TAGS)) if (!TAGS[k] || !TAGS[k].length) delete TAGS[k];
-   try { localStorage.setItem(STORE_KEY, JSON.stringify(TAGS)); }
+   try {
+     localStorage.setItem(STORE_KEY, JSON.stringify(TAGS));
+     localStorage.setItem(HIDES_AT, JSON.stringify([...HIDES]));
+   }
    catch (e) {
      if (storageWorks) {
        storageWorks = false;
@@ -3851,17 +4160,58 @@ __CARDS__
    return true;
  }
 
+ // The photographs that hide along with photograph i, itself included: its
+ // near-duplicate group.
+ const byDupGroup = new Map();
+ F_DUPGROUP.forEach((g, i) => {
+   if (g === '') return;
+   if (!byDupGroup.has(g)) byDupGroup.set(g, []);
+   byDupGroup.get(g).push(i);
+ });
+ const relatedTo = i => byDupGroup.get(F_DUPGROUP[i]) || [i];
+
+ // The hide box on a card. Near-duplicates go and come back together, whichever
+ // of them was ticked.
+ function setHidden(card, on) {
+   const i = +card.dataset.idx, group = relatedTo(i);
+   if (on === group.some(j => HIDES.has(F_KEY[j]))) return false;
+   if (on) HIDES.add(F_KEY[i]);
+   else for (const j of group) HIDES.delete(F_KEY[j]);
+   persist();
+   const from = card.contains(document.activeElement) ? document.activeElement.className : '';
+   apply();
+   // The card has usually just gone, taking the keyboard with it: on to the
+   // same control on the next one.
+   if (from && card.classList.contains('hidden')) {
+     let next = card.nextElementSibling;
+     while (next && next.classList.contains('hidden')) next = next.nextElementSibling;
+     const to = next && next.getElementsByClassName(from)[0];
+     if (to) to.focus({preventScroll: true});
+   }
+   const others = group.length - 1;
+   toast((on ? 'Hidden: ' : 'No longer hidden: ') + F_NAME[i] + (others ? ' and ' + others +
+         (others === 1 ? ' near-duplicate' : ' near-duplicates') : '') +
+         (on ? '. Save tags to keep it off Ghost too.' : '.'), 'Undo',
+         () => setHidden(card, !on));
+   return true;
+ }
+
  // Wired when a card is moved into the grid, not at load: most of them are
  // still in the template, and a listener on an inert node earns nothing.
  function wireTagInput(card) {
    const input = card.querySelector('.taginput');
+   const box = card.querySelector('.hidebox');
+   if (box) box.addEventListener('change', () => setHidden(card, box.checked));
    // Comma and Enter both commit. Blur catches the half-typed tag people leave
    // behind when they click away, which is the most common way to lose one.
    input.addEventListener('keydown', e => {
      if (e.key === 'Enter' || e.key === ',') {
        e.preventDefault();
-       addTagToCard(card, input.value);
+       // Emptied first: hiding the card takes the focus from this box, and the
+       // blur below would otherwise commit the same text again.
+       const typed = input.value;
        input.value = '';
+       addTagToCard(card, typed);
      } else if (e.key === 'Backspace' && !input.value) {
        const cur = tagsFor(card.dataset.tagkey);
        if (cur.length) {
@@ -4009,7 +4359,9 @@ __CARDS__
  }
 
  if (saveBtn) saveBtn.onclick = () => {
-   const blob = new Blob([JSON.stringify(TAGS, null, 2)], {type: 'application/json'});
+   const all = {...TAGS};
+   if (HIDES.size) all[HIDDEN_KEY] = [...HIDES].sort();
+   const blob = new Blob([JSON.stringify(all, null, 2)], {type: 'application/json'});
    const a = document.createElement('a');
    a.href = URL.createObjectURL(blob);
    a.download = 'tags.json';
@@ -4021,7 +4373,9 @@ __CARDS__
  };
 
  // Load tags: a file saved earlier takes the place of what is here, with Undo.
- function setTags(next) {
+ // hides is left out for a file that has no such list, and then nothing changes.
+ function setTags(next, hides) {
+   if (hides) { HIDES.clear(); hides.forEach(k => HIDES.add(k)); }
    for (const k of Object.keys(TAGS)) delete TAGS[k];
    for (const k of Object.keys(next)) TAGS[k] = next[k];
    persist();
@@ -4038,7 +4392,10 @@ __CARDS__
                          .map(c => c.dataset.tagkey));
    const next = {};
    let hit = 0, other = 0;
+   const hides = Array.isArray(raw[HIDDEN_KEY]) ?
+     raw[HIDDEN_KEY].filter(k => typeof k === 'string') : null;
    for (const key of Object.keys(raw)) {
+     if (key === HIDDEN_KEY) continue;
      if (!Array.isArray(raw[key]) || !raw[key].length) continue;
      if (!known.has(key)) { other++; continue; }
      const tags = new Map();
@@ -4048,20 +4405,22 @@ __CARDS__
      }
      if (tags.size) { next[key] = [...tags.values()].sort((a, b) => a.localeCompare(b)); hit++; }
    }
-   if (!hit) {
+   if (!hit && !hides) {
      toast(other ? 'None of the photographs in ' + name + ' are in this report'
                  : 'No tags in ' + name);
      return;
    }
-   const before = JSON.parse(JSON.stringify(TAGS));
-   if (allTags().length && !confirm('Replace the tags in this report with the ones in ' +
-                                    name + '?')) return;
-   setTags(next);
+   const before = JSON.parse(JSON.stringify(TAGS)), beforeHides = [...HIDES];
+   if ((allTags().length || (hides && HIDES.size)) &&
+       !confirm('Replace the ' + (hides && !OMIT ? 'tags and hidden photographs' : 'tags') +
+                ' in this report with the ones in ' + name + '?')) return;
+   setTags(next, hides);
    dirty = false;
    if (saveBtn) saveBtn.textContent = 'Save tags';
    toast('Tags loaded for ' + hit + (hit === 1 ? ' photo' : ' photos') +
-         (other ? ', ' + other + ' not in this report' : ''),
-         'Undo', () => { setTags(before); toast('Put the earlier tags back'); });
+         (other ? ', ' + other + ' not in this report' : '') +
+         (hides && !OMIT ? ', ' + hides.length + ' hidden' : ''),
+         'Undo', () => { setTags(before, beforeHides); toast('Put the earlier tags back'); });
  }
  document.getElementById('loadtags').onclick = () => {
    const f = document.createElement('input');
@@ -4076,7 +4435,52 @@ __CARDS__
    f.click();
  };
 
- let verdictFilter = 'all', showDups = false, query = '', kindFilter = 'all', folderFilter = 'all';
+ // 1 where the photograph, or a near-duplicate of it, is ticked to hide.
+ const HID = new Uint8Array(N);
+ // Which photographs are on show: the visible ones, the hidden ones, or both.
+ // Every view goes by these, and each report opens on the visible ones.
+ const showsEl = document.getElementById('shows');
+ const visBtn = document.getElementById('showvis'), hidBtn = document.getElementById('showhid');
+ let seeVisible = true, seeHidden = false;
+ function setShows(vis, hid) {
+   seeVisible = vis; seeHidden = hid;
+   apply();
+ }
+ if (!OMIT) {
+   // Switching off the only one on turns the other on, rather than leaving
+   // a page with nothing on it.
+   visBtn.onclick = () => setShows(!seeVisible, seeVisible || seeHidden);
+   hidBtn.onclick = () => setShows(seeVisible || seeHidden, !seeHidden);
+ }
+ function markHidden() {
+   if (OMIT) return;
+   HID.fill(0);
+   for (let i = 0; i < N; i++)
+     if (HIDES.has(F_KEY[i])) for (const j of relatedTo(i)) HID[j] = 1;
+   const count = HID.reduce((n, h) => n + h, 0);
+   // Until something is hidden there is nothing to choose between.
+   showsEl.style.display = count ? '' : 'none';
+   document.body.classList.toggle('has-hidden', count > 0);
+   if (!count) { seeVisible = true; seeHidden = false; }
+   hidBtn.textContent = 'Hidden (' + count + ')';
+   for (const [b, on] of [[visBtn, seeVisible], [hidBtn, seeHidden]]) {
+     b.classList.toggle('on', on);
+     b.setAttribute('aria-pressed', on);
+   }
+ }
+ // The ratings picked. None means all of them.
+ let ratings = [];
+ const rateBtns = [...document.querySelectorAll('button[data-f]')];
+ function setRatings(list) {
+   // Every rating picked is the same as All.
+   ratings = list.length < rateBtns.length - 1 ? list : [];
+   for (const b of rateBtns) {
+     const on = b.dataset.f === 'all' ? !ratings.length : ratings.includes(b.dataset.f);
+     b.classList.toggle('on', on);
+     b.setAttribute('aria-pressed', on);
+   }
+ }
+ let showDups = false, query = '', kindFilter = 'all', folderFilter = 'all';
  const shown = document.getElementById('shown');
  // Two passes, and the split is the point. The first runs over the arrays
  // harvested at load and decides what matches; it touches no elements, so it
@@ -4087,9 +4491,15 @@ __CARDS__
    const folderOpen = view === 'folders' && openGroup >= 0;
    // Lowercased and wrapped once rather than once per photograph.
    const chips = selected.map(t => '|' + t.toLowerCase() + '|');
+   markHidden();
+   // With only the hidden ones on show every near-duplicate is listed too: they
+   // are all hidden, so they all belong in the list.
+   const onlyHidden = seeHidden && !seeVisible;
+   document.body.classList.toggle('only-hidden', onlyHidden);
    for (let i = 0; i < N; i++) {
-     let ok = verdictFilter === 'all' || F_VERDICT[i] === verdictFilter;
-     if (ok && !showDups) ok = F_DUP[i] === '0';
+     let ok = !ratings.length || ratings.includes(F_VERDICT[i]);
+     if (ok) ok = HID[i] ? seeHidden : seeVisible;
+     if (ok && !showDups) ok = F_DUP[i] === '0' || onlyHidden;
      if (ok && kindFilter !== 'all') ok = F_KIND[i] === kindFilter;
      // data-foldertop is the top-level folder, computed in Python, so selecting
      // a folder brings in its subfolders (Old Faithful, Publish) with a plain
@@ -4114,8 +4524,14 @@ __CARDS__
      MATCH[i] = ok ? 1 : 0;
      if (ok) n++;
    }
-   for (const c of grid.children)
-     c.classList.toggle('hidden', !MATCH[+c.dataset.idx]);
+   for (const c of grid.children) {
+     const i = +c.dataset.idx;
+     c.classList.toggle('hidden', !MATCH[i]);
+     if (OMIT) continue;
+     // Set even where nothing changed: a box ticked by hand is ahead of its class.
+     c.classList.toggle('hid', !!HID[i]);
+     c.querySelector('.hidebox').checked = !!HID[i];
+   }
    if (inIndex()) {
      // n is every photograph that matched, across all the folders still
      // standing, so the two halves of this line answer different questions.
@@ -4123,10 +4539,13 @@ __CARDS__
      if (shown) shown.textContent =
        nf + (nf === 1 ? ' folder' : ' folders') + ' · ' + n + ' shown';
    } else {
-     emptyEl.style.display = 'none';
+     emptyEl.style.display = onlyHidden && !n ? 'block' : 'none';
+     if (onlyHidden) emptyEl.textContent = folderOpen &&
+       !byGroup[openGroup].some(i => HID[i]) ? 'Nothing is hidden in this folder.'
+       : 'No hidden photograph matches. Clear the search or pick another band.';
      if (shown) shown.textContent = n + ' shown';
      if (folderOpen) {
-       const all = byGroup[openGroup].length;
+       const all = byGroup[openGroup].filter(i => HID[i] ? seeHidden : seeVisible).length;
        crumbN.textContent = n === all
          ? n + (n === 1 ? ' photo' : ' photos') : n + ' of ' + all;
      }
@@ -4307,6 +4726,7 @@ __CARDS__
    // Score and date are read off what survived the filters, so the tiles are
    // reordered alongside being repainted.
    sortFolders(indexSort);
+   emptyEl.textContent = 'Nothing matches. Clear the search or pick another band.';
    emptyEl.style.display = count ? 'none' : 'block';
    return count;
  }
@@ -4377,6 +4797,22 @@ __CARDS__
    // back to the top of the document; the way out is where it belongs.
    focusSoon(document.getElementById('back'));
  }
+ // The folder name on a card: that folder, and everything in it. Whatever was
+ // narrowing the page is cleared. Near-duplicates stay behind their checkbox, and
+ // the Visible and Hidden buttons stay as they are.
+ function openWholeFolder(gi) {
+   clearTimeout(qTimer); qTimer = null;
+   qEl.value = ''; query = '';
+   selected.length = 0; closeMenu(); renderChips();
+   setRatings([]);
+   document.getElementById('kind').value = kindFilter = 'all';
+   view = 'folders';
+   openFolder(gi);
+ }
+ grid.addEventListener('click', e => {
+   const name = e.target.closest('.card .folder');
+   if (name) openWholeFolder(+name.closest('.card').dataset.group);
+ });
  function closeFolder() {
    const was = openGroup;
    openGroup = -1;
@@ -4406,9 +4842,13 @@ __CARDS__
 
  document.getElementById('kind').onchange = e => { kindFilter = e.target.value; apply(); };
  document.getElementById('folder').onchange = e => { folderFilter = e.target.value; apply(); };
- document.querySelectorAll('button[data-f]').forEach(b => b.onclick = () => {
-   document.querySelectorAll('button[data-f]').forEach(x => x.classList.remove('on'));
-   b.classList.add('on'); verdictFilter = b.dataset.f; apply();
+ setRatings([]);
+ rateBtns.forEach(b => b.onclick = () => {
+   const r = b.dataset.f;
+   // A page with two ratings switches between them, since both would be All.
+   setRatings(r === 'all' ? [] : rateBtns.length < 4 ? [r]
+              : ratings.includes(r) ? ratings.filter(x => x !== r) : [...ratings, r]);
+   apply();
  });
  document.getElementById('dups').onchange = e => { showDups = e.target.checked; apply(); };
  // The tag menu reopens on every keystroke - it is what you are watching while
@@ -4926,7 +5366,8 @@ def fill_template(template: str, values: dict) -> str:
 def write_html(rows, dest: Path, stats: dict,
                view: str = "folders",
                folder_outline: str = DEFAULT_FOLDER_OUTLINE,
-               strong_top: bool = False) -> None:
+               strong_top: bool = False, hide: Iterable[str] = (),
+               unhide: Iterable[str] = (), omit_hidden: bool = False) -> None:
     previews_dir = dest.parent / "previews"
     # Which gallery each photograph belongs to. The order here is the order the
     # tiles are numbered in; the page sorts them for display.
@@ -4939,11 +5380,16 @@ def write_html(rows, dest: Path, stats: dict,
         if g not in group_idx:
             group_idx[g] = len(groups)
             groups.append(g)
+    # Near-duplicates share a number, so the page can hide a whole group at once.
+    dup_idx: dict[str, int] = {}
+    for r in rows:
+        if r["dup_of"]:
+            dup_idx.setdefault(r["dup_of"], len(dup_idx))
     cards = []
     for r in rows:
         if r["error"]:
             continue
-        verdict = r["verdict"] or "PASS"
+        verdict = r["verdict"] or "LOW"
         is_dup = 1 if r["dup_of"] else 0
         thumb = f"thumbs/{thumb_name(r['path'])}"
         is_vid = (r["source_type"] == "video_frame")
@@ -4958,8 +5404,9 @@ def write_html(rows, dest: Path, stats: dict,
         res_txt = pretty_resolution(wpx, hpx)
         # The folder takes a line to itself, being the one field of unbounded
         # length. Its title attribute carries the full name when it is elided.
-        folder_html = (f'<div class="folder" title="{html.escape(folder_shown, quote=True)}">'
-                       f'{html.escape(folder_shown)}</div>') if folder_shown else ""
+        folder_html = (f'<button type="button" class="folder" '
+                       f'title="{html.escape(folder_shown, quote=True)}">'
+                       f'{html.escape(folder_shown)}</button>') if folder_shown else ""
         # Date, time and resolution below it, each wrapped so a break can fall
         # between facts but never inside one.
         atoms = spec_atoms(iso, wpx, hpx)
@@ -4991,8 +5438,13 @@ def write_html(rows, dest: Path, stats: dict,
         # the only one - a folder name arrives from a disk, and neither guard
         # is somewhere a future edit should have to remember.
         folder_url = html.escape(win_folder_url(real), quote=True)
+        hide_box = "" if omit_hidden else (
+                 f'<label class="hide" title="Keep this photograph and its near-duplicates '
+                 f'out of the report, the CSV files and Ghost"><input type="checkbox" '
+                 f'class="hidebox" aria-label="Hide {html.escape(r["filename"], quote=True)}">'
+                 f'hide</label>')
         links = (f'<a href="#" data-view="1">view</a>'
-                 f'<a href="{folder_url}">open folder</a>')
+                 f'<a href="{folder_url}">open folder</a>{hide_box}')
         if is_vid:
             vid_badge = ('<span class="badge VIDEO">VIDEO '
                          f'{html.escape(hhmmss(r["timestamp_s"] or 0))}</span>')
@@ -5006,6 +5458,7 @@ def write_html(rows, dest: Path, stats: dict,
 
         cards.append(f"""<div class="card{' dup' if is_dup else ''}"
    data-verdict="{html.escape(verdict)}" data-dup="{is_dup}"
+   data-dupgroup="{dup_idx.get(r['dup_of'] or r['path'], '')}"
    data-kind="{'video' if is_vid else 'photo'}" data-search="{search_blob}"
    data-date="{html.escape(iso or '', quote=True)}"
    data-sortscore="{(r['composite'] or 0):.4f}"
@@ -5096,11 +5549,21 @@ def write_html(rows, dest: Path, stats: dict,
                     else "photograph quality"),
         "MORE_BANDS": "" if strong_top else (
             '\n    <button data-f="MAYBE">Maybe</button>'
-            '\n    <button data-f="PASS">Pass</button>'),
+            '\n    <button data-f="LOW">Low</button>'),
         "CARDS": "\n".join(cards),
         "STATS": stats_html,
         "FOLDER_OPTIONS": "\n".join(options),
         "GROUPS_JSON": script_json(groups),
+        "HIDDEN_KEY": HIDDEN_KEY,
+        "OMIT": "true" if omit_hidden else "false",
+        # A report made to leave them out must not list them either.
+        "FILE_HIDES": script_json([] if omit_hidden else sorted(hide)),
+        "FILE_SHOWS": script_json([] if omit_hidden else sorted(unhide)),
+        "SHOWS": "" if omit_hidden else
+            '    <span id="shows" role="group" aria-label="Photographs shown" style="display:none">'
+            '\n      <button type="button" id="showvis">Visible</button>'
+            '\n      <button type="button" id="showhid">Hidden</button>\n    </span>\n',
+        "AND_HIDES": "" if omit_hidden else " and hidden photographs",
         "FOLDLINE": pal["line"],
         "FOLDLINEHOVER": pal["hover"],
         "VIEW": "all" if view == "all" else "folders",
@@ -5192,13 +5655,53 @@ def filter_hidden(rows, root: Path, min_edge: int = MIN_IMAGE_EDGE, quiet: bool 
 def build_reports(cache: Cache, out_dir: Path, root: Path,
                   min_edge: int = MIN_IMAGE_EDGE, view: str = "folders",
                   folder_outline: str = DEFAULT_FOLDER_OUTLINE,
-                  strong_top: bool = False) -> None:
+                  strong_top: bool = False, omit_hidden: bool = False) -> None:
     """
     The full report, or with strong_top only the shortlist, under its own file
-    names so that neither report replaces the other.
+    names so that neither report replaces the other. omit_hidden leaves the
+    photographs hidden in the report out of it altogether, for sharing.
     """
-    rows = filter_hidden(cache.all_rows(), root, min_edge)
-    tags = load_tags(out_dir)      # for the CSV files only
+    every = cache.all_rows()
+    try:
+        import_web_hides(out_dir, every)
+    except TagsUnreadable as exc:
+        log(f"WARNING:   {exc}, so the choices from your Ghost page were not taken in.")
+    rows = filter_hidden(every, root, min_edge)
+    tags = load_tags(out_dir)
+    was_hidden, returned = load_hide_record(out_dir)
+    keys = current_hide_keys(out_dir)
+    hidden = with_near_duplicates(rows, keys)
+    if hidden:
+        log(f"Hidden:    {len(hidden)} photographs hidden in the report are left out of the "
+            f"CSV files, near-duplicates included. " + (
+                f"They are not in the report either (--omit-hidden), but their images are "
+                f"still in {out_dir / 'thumbs'} and previews." if omit_hidden else
+                "The Hidden button in the report shows them."))
+    elif omit_hidden:
+        log(f"NOTE:      --omit-hidden had nothing to leave out: {TAGS_FILE} hides no "
+            f"photographs. Tick hide in the report, save the tags and put the file in "
+            f"{out_dir} first.")
+    # What was unhidden on a Ghost page was unhidden on purpose.
+    unhidden = load_unhidden(out_dir) - hidden
+    back = {r["path"] for r in rows if r["path"] in was_hidden} - hidden - unhidden
+    if back:
+        log(f"WARNING:   {len(back)} photographs that were hidden no longer are, "
+            f"because {TAGS_FILE} or the near-duplicates have changed:")
+        for p in sorted(back)[:10]:
+            log(f"             {p}")
+        if len(back) > 10:
+            log(f"             and {len(back) - 10} more")
+        log("           If you didn't mean to show them, hide them again and save the tags. "
+            "Publishing to Ghost will ask before it includes them.")
+    note_moved(keys)
+    save_hide_record(out_dir, hidden | keys, (returned | was_hidden) - hidden - keys - unhidden)
+
+    # The reports carry every row, so that a photograph can be unhidden there.
+    # Everything counted or exported works from what is left.
+    page_rows = rows
+    rows = [r for r in rows if r["path"] not in hidden]
+    if omit_hidden:
+        page_rows = rows
     stats = {
         "total": sum(1 for r in rows if not r["error"]),
         "top": sum(1 for r in rows if r["verdict"] == "TOP PICK" and not r["dup_of"]),
@@ -5214,13 +5717,16 @@ def build_reports(cache: Cache, out_dir: Path, root: Path,
     }
     # A shortlisted photograph's near-duplicates stay in the --strong-top report,
     # hidden behind its checkbox as in the full one.
-    strong = [r for r in rows if not r["error"] and r["verdict"] in SHORTLIST_VERDICTS]
+    def listed(some):
+        return [r for r in some if not r["error"] and r["verdict"] in SHORTLIST_VERDICTS]
+    strong = listed(rows)
     shortlist = [r for r in strong if not r["dup_of"]]
 
     if strong_top:
         page, table = (out_dir / f"report_strong_top.{ext}" for ext in ("html", "csv"))
-        write_html(strong, page, stats, view=view, folder_outline=folder_outline,
-                   strong_top=True)
+        write_html(listed(page_rows), page, stats, view=view, folder_outline=folder_outline,
+                   strong_top=True, hide=keys, unhide=unhidden,
+                   omit_hidden=omit_hidden)
         write_csv(strong, table, tags)
         log(f"Shortlist report: {page}")
         log(f"  {stats['top']} top picks + {stats['strong']} strong = {len(shortlist)} "
@@ -5233,8 +5739,9 @@ def build_reports(cache: Cache, out_dir: Path, root: Path,
         log("  (report.html, report.csv and shortlist.csv are left as they were)")
         return
 
-    write_html(rows, out_dir / "report.html", stats,
-               view=view, folder_outline=folder_outline)
+    write_html(page_rows, out_dir / "report.html", stats,
+               view=view, folder_outline=folder_outline, hide=keys, unhide=unhidden,
+               omit_hidden=omit_hidden)
     write_csv(rows, out_dir / "report.csv", tags)
     write_csv(shortlist, out_dir / "shortlist.csv", tags)
 
@@ -5255,6 +5762,114 @@ def overlaps(a: Path, b: Path) -> bool:
     """Whether one folder is the other, or holds it."""
     a, b = a.resolve(), b.resolve()
     return a == b or a in b.parents or b in a.parents
+
+
+def library_root(row) -> Optional[str]:
+    """The library folder a row was scored under: its path, less its path within it."""
+    path, rel = row["path"] or "", row["rel_path"] or ""
+    if rel and path.endswith(rel) and path[:-len(rel)].endswith(("/", "\\")):
+        return path[: -len(rel)]
+    return None
+
+
+def libraries_in(out_dir: Path) -> list[Path]:
+    """The photo libraries an output folder holds scores for. There should be one."""
+    db = out_dir / "scores.sqlite3"
+    if not db.exists():
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.row_factory = sqlite3.Row
+            roots = {library_root(r) for r in conn.execute("SELECT path, rel_path FROM photos")}
+    except sqlite3.Error:
+        return []                       # opening it for the run says what is wrong
+    return sorted(Path(r) for r in roots if r)
+
+
+def mixed_libraries(out_dir: Path) -> bool:
+    """Whether an output folder holds more than one library, having named them."""
+    known = libraries_in(out_dir)
+    if len(known) < 2:
+        return False
+    log(f"ERROR: {out_dir} holds the scores of more than one library:")
+    for k in known:
+        log(f"         {k}")
+    return True
+
+
+def from_older_version(out_dir: Path) -> bool:
+    """Whether the scores there lack a column this version needs, having said so."""
+    def columns(conn):
+        return {r[1] for r in conn.execute("PRAGMA table_info(photos)")}
+
+    db = out_dir / "scores.sqlite3"
+    if not db.exists():
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(db)) as conn, \
+                contextlib.closing(sqlite3.connect(":memory:")) as fresh:
+            fresh.executescript(SCHEMA)
+            have = columns(conn)
+            if not have or columns(fresh) <= have:
+                return False
+    except sqlite3.Error:
+        return False                    # opening it for the run says what is wrong
+    log(f"ERROR: the scores in {out_dir} are from an older version of Photo Scout.")
+    log("       Run photo_scout.py with --reset, and the same --out if you use one, to score")
+    log(f"       your library once more. Your photographs and {TAGS_FILE} are not touched.")
+    return True
+
+
+def same_folder(a: Path, b: Path) -> bool:
+    if os.path.normcase(a) == os.path.normcase(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def choose_library(given: Optional[str], out_dir: Path, reset: bool,
+                   needs_photos: bool) -> Optional[Path]:
+    """
+    The library this run works on, or None, having said why, if it can't go on.
+
+    An output folder holds one library, and remembers which, so --root is only
+    needed the first time. Another library is never added to it: its photographs
+    would join the report, and the next gallery published, unasked.
+    """
+    known = libraries_in(out_dir)
+    if not given and not known:
+        log(f"ERROR: nothing has been scored in {out_dir} yet, so --root is needed to say where")
+        log(r'       your photographs are, e.g. --root "D:\Photos".')
+        return None
+    if not (given and reset) and mixed_libraries(out_dir):
+        log("       Nothing was changed. An output folder is for one library. To start this one")
+        log("       again with one of them, add --root and --reset, which erases the scores in it.")
+        log("       Give each of the others its own folder with --out.")
+        return None
+    root = Path(given).expanduser().resolve() if given else known[0]
+    if given and known and not reset and not same_folder(root, known[0]):
+        if not root.is_dir():
+            log(f"ERROR: root not found: {root}")
+            log(f"       This output folder's library is {known[0]}. Leave out --root to use it.")
+            return None
+        inside = known[0] in root.parents
+        log(f"ERROR: this output folder already holds the scores for {known[0]}.")
+        log(f"       You asked for {root}. Nothing was changed.")
+        log(f"       - To score only that folder, use --folder \"{root.relative_to(known[0])}\" "
+            "instead of --root." if inside else
+            f"       - To score a folder inside {known[0]}, use --folder.")
+        log("       - To keep both libraries, add --out with another folder.")
+        log(f"       - To replace {known[0]} with this one, add --reset. This erases its scores.")
+        return None
+    if not root.is_dir() and (needs_photos or reset or not known):
+        log(f"ERROR: root not found: {root}")
+        if known:
+            log("       Is the drive connected? If you moved the library, give its new place with")
+            log("       --root and --reset, which scores it again.")
+        return None
+    return root
 
 
 # Everything Photo Scout ever writes to its output folder, and so everything
@@ -5345,7 +5960,9 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
     if keep.exists():
         log(f"  {TAGS_FILE} will be PRESERVED - tags are your work, not output.")
 
-    others = sorted(n for n, p in names.items() if p not in doomed and n != TAGS_FILE)
+    others = sorted(n for n, p in names.items()
+                    if p not in doomed and n not in (TAGS_FILE, HIDDEN_FILE)
+                    and not n.startswith("psc-web-hidden"))
     if others:
         log(f"  Left alone, since Photo Scout did not make them: {', '.join(others[:6])}"
             f"{' ...' if len(others) > 6 else ''}")
@@ -5388,15 +6005,17 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", required=True,
+    ap.add_argument("--root",
                     help=r'Photo library to score, e.g. /path/to/photos or "D:\Photos". '
-                         r'READ-ONLY: nothing is ever written, changed or deleted '
+                         r'Needed the first time; after that the output folder remembers it. '
+                         r'An output folder holds one library. READ-ONLY: nothing is ever written, changed or deleted '
                          r'inside it.')
     ap.add_argument("--out", metavar="DIR",
-                    help="Where to keep scores, thumbnails, previews and reports. "
+                    help="Where to keep scores, thumbnails, previews and reports, for one "
+                         "library. "
                          "Defaults to a '_photo_scout' folder beside this script. "
                          "Must not be inside --root, or contain it.")
-    ap.add_argument("--folder", help="Score only this subfolder of --root")
+    ap.add_argument("--folder", help="Score only this subfolder of the library")
     ap.add_argument("--limit", type=int, help="Stop after N new images (for testing)")
     ap.add_argument("--rescore", action="store_true",
                     help="Run the models on every photograph again, even ones already "
@@ -5412,6 +6031,11 @@ def main(argv=None) -> int:
                     help="Write a report of only the TOP PICK and STRONG photographs, as "
                          "report_strong_top.html and .csv, instead of the full report. "
                          "Add --report-only to make it from what is already scored.")
+    ap.add_argument("--omit-hidden", action="store_true",
+                    help="Leave the photographs hidden in the report (saved in tags.json) out "
+                         "of the report file altogether, along with the hide boxes and the "
+                         "Visible and Hidden buttons, so it can be shared. Run again without it to get them "
+                         "back.")
     ap.add_argument("--calibrate", action="store_true",
                     help="Refit the score curve to your library now, rather than when "
                          "it has next grown by 10%%. Use it after changing the weights "
@@ -5463,12 +6087,12 @@ def main(argv=None) -> int:
         log("       Wanted a hex value like #b09468 or #b96, and nothing else.")
         return 2
 
-    root = Path(args.root).expanduser().resolve()
-    if not root.is_dir():
-        log(f"ERROR: root not found: {root}")
-        return 2
-
     out_dir = Path(args.out).expanduser().resolve() if args.out else DEFAULT_OUT_DIR
+    # Reports and calibration work from what is saved, so the drive can be away.
+    root = choose_library(args.root, out_dir, args.reset,
+                          needs_photos=not (args.report_only or args.calibrate))
+    if root is None or (not args.reset and from_older_version(out_dir)):
+        return 2
 
     # The photo library is read-only input. Refuse to put working files in it,
     # so scores, thumbnails and previews can never end up among the originals.
@@ -5524,10 +6148,10 @@ def run_modes(args, root: Path, out_dir: Path, cache: "Cache",
         with RUN.stage("Reports"):
             build_reports(cache, out_dir, root, args.min_edge,
                           view=args.view, folder_outline=args.folder_outline,
-                          strong_top=args.strong_top)
+                          strong_top=args.strong_top, omit_hidden=args.omit_hidden)
 
     def stills():
-        if not args.no_extract and not args.no_video and have_ffmpeg():
+        if not args.no_extract and not args.no_video and root.is_dir() and have_ffmpeg():
             with RUN.stage("Video stills"):
                 written = run_extraction(cache, out_dir)
             if not written:

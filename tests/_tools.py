@@ -10,6 +10,9 @@ import importlib.util
 import os
 import shutil
 import sys
+from functools import cache
+
+from _shared import finish
 
 HOW = {
     "boto3": "pip install -r requirements-s3.txt",
@@ -40,17 +43,17 @@ def have(name: str) -> bool:
     return bool(found)
 
 
-def need(*names: str, ok: bool = True) -> None:
-    """End the suite here if something is missing. `ok` is how it has gone so far."""
+def need(*names: str) -> None:
+    """End the suite here if something is missing."""
     if not all([have(n) for n in names]):
-        finish_early(ok)
+        finish_early()
 
 
-def finish_early(ok: bool) -> None:
-    print("\n" + ("THE REST WAS SKIPPED" if ok else "SOME CHECKS FAILED"))
-    sys.exit(0 if ok else 1)
+def finish_early() -> None:
+    finish("THE REST WAS SKIPPED")
 
 
+@cache
 def find_browser():
     """Playwright's sync_playwright if its Chromium starts, else None."""
     if not have("playwright"):
@@ -67,6 +70,6 @@ def find_browser():
     return sync_playwright
 
 
-def browser(ok: bool = True):
+def browser():
     """The same, ending the suite here if there is none."""
-    return find_browser() or finish_early(ok)
+    return find_browser() or finish_early()

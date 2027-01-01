@@ -17,25 +17,16 @@ by construction. So the test below does not merely assert the invariant - it
 first demonstrates the failure mode that would exist without the normalization,
 then shows the pipeline is immune to it.
 """
-import contextlib, csv, io, re, shutil, sqlite3, sys
+import contextlib, csv, io, re, shutil, sqlite3
 from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# The suites live in tests/ but import the scripts from the repository root,
-# so ROOT - not this file's own folder - is what goes on sys.path.
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+from _shared import check, finish, scorer         # noqa: E402
 from _scratch import scratch                      # noqa: E402
 SCRATCH = scratch("minsize")
 import photo_scout as ps                      # noqa: E402
 import photo_scout_ghost as pg                # noqa: E402
-
-ok = True
-def check(label, cond, extra=""):
-    global ok
-    ok &= bool(cond)
-    print(f"{'PASS' if cond else 'FAIL'}  {label}" + (f"  {extra}" if extra else ""))
 
 
 print("=== below_size_floor ===")
@@ -173,17 +164,10 @@ for name, size in {**JUNK, **KEEP}.items():
          .save(LIB / "2011-06-28 - Wyoming" / name)
 
 
-class FakeScorer:
-    def __init__(self, *a, **k): self.n = 0
-    def score(self, img, detail=None):
-        self.n += 1
-        return {"laion_raw": float(np.clip(5.0 + np.sin(self.n * 1.7) * 0.6, 3.9, 6.1)),
-                "musiq_raw": float(np.clip(4.9 + np.cos(self.n * 1.1) * 0.5, 3.1, 6.2)),
-                "subject_score": 95.0, "subject_label": ps.PRIMARY_PROMPTS[0][1],
-                "subject_tier": "primary"}
+ps.Scorer = scorer(lambda n: 5.0 + np.sin(n * 1.7) * .6,
+                   lambda n: 4.9 + np.cos(n * 1.1) * .5)
 
 
-ps.Scorer = FakeScorer
 ps.DEFAULT_OUT_DIR = OUT
 pg.ps.DEFAULT_OUT_DIR = OUT
 
@@ -271,15 +255,10 @@ for w, h in SIZES:
         RLIB / "filler" / f"same_{w}.jpg", "JPEG", quality=95)
 
 
-class ConstantScorer:
-    """Identical model output for every image, so only the pixel maths varies."""
-    def __init__(self, *a, **k): pass
-    def score(self, img, detail=None):
-        return {"laion_raw": 5.55, "musiq_raw": 5.05, "subject_score": 95.0,
-                "subject_label": ps.PRIMARY_PROMPTS[0][1], "subject_tier": "primary"}
+# The same answer for every image, so only the pixel maths varies.
 
 
-ps.Scorer = ConstantScorer
+ps.Scorer = scorer(5.55, 5.05)
 with contextlib.redirect_stdout(io.StringIO()):
     ps.main(["--root", str(RLIB), "--out", str(ROUT)])
 
@@ -366,5 +345,4 @@ check("and the Ghost shortlist is unaffected too",
       len(items) == before and before > 0, f"{len(items)} vs {before}")
 
 
-print("\n" + ("ALL PASS" if ok else "FAILURES ABOVE"))
-sys.exit(0 if ok else 1)
+finish()
