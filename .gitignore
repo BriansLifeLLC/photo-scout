@@ -36,6 +36,7 @@ _photo_scout/*
 tags*.json
 psc-web-tags*.json
 psc-web-hidden*.json*
+library.json
 
 # ---- the optional link-preview Worker -----------------------------------
 # wrangler.toml carries your own domain and route; wrangler.toml.example, which

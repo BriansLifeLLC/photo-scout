@@ -47,7 +47,9 @@ for folder, n in layout.items():
     d.mkdir(parents=True, exist_ok=True)
     for i in range(n):
         p = d / f"DSC_{i:04d}.JPG"
-        synth(hash((folder, i)) % 10**6).save(p, "JPEG", quality=92)
+        # The same photographs every time. They came from hash() once, which differs from
+        # run to run, and about one set in fifty had near-duplicates too far apart to match.
+        synth(len(made)).save(p, "JPEG", quality=92)
         made.append(p)
 
 # deliberate near-duplicates: same content, different exposure + tiny crop
@@ -423,6 +425,13 @@ check("with a line per stage that ran",
       all(x in sm for x in ("Scoring", "Duplicates", "Reports"))
       and re.search(r"Scoring\s+\S.*5 images, [\d.]+ per second", sm), sm)
 check("and none for a stage that did not", "Calibration" not in sm and "Video stills" not in sm)
+check("scoring is broken down by step, with the wait for the drive",
+      all(x in sm for x in (ps.PART_READ, ps.PART_SAVE_IMAGES, ps.PART_MEASURE, "Everything else"))
+      and re.search(r"Reading photos\s.*%\s+about .* waiting for the drive", sm), sm)
+check("with no line for videos when there are none", ps.PART_VIDEO not in sm, sm)
+shares = [int(n) for n in re.findall(r"(\d+)%", sm)]
+check("and both halves add up to the whole: the run, and the work done several at a time",
+      abs(sum(shares) - 200) <= len(shares), str(shares))
 
 rc, log = run()
 sm = summary(log)
@@ -431,6 +440,7 @@ check("nothing new to score: says no models were loaded, at the start and the en
       and "Done. No models loaded - nothing new to score." in sm, sm)
 check("and the summary shows the library check, not scoring",
       "Library check" in sm and "nothing new to score" in sm and "Scoring" not in sm, sm)
+check("with no breakdown either", ps.PART_READ not in sm and "%" not in sm, sm)
 
 rc, log = run("--report-only")
 sm = summary(log)

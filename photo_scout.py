@@ -72,16 +72,22 @@ See INSTALL.md for install steps.
 from __future__ import annotations
 
 import argparse
+import collections
+import concurrent.futures
 import contextlib
 import csv
+import errno
+import functools
 import hashlib
 import html
 import importlib.metadata
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
+import threading
 import time
 import traceback
 from dataclasses import dataclass
@@ -463,6 +469,16 @@ HIDDEN_KEY = "hidden_photos"
 # Which photographs tags.json hid last time, so that a tags.json which would
 # bring some back is noticed. Kept by --reset along with tags.json.
 HIDDEN_FILE = "hidden_photos.json"
+# What this library is, and what has been renamed in it. Kept by --reset too: it
+# is what ties photographs to their hearts and uploads on Ghost.
+LIBRARY_FILE = "library.json"
+LOCK_FILE = ".photo_scout.lock"         # held by the run that is using the output folder
+# How far apart two modified times can be and still be the same: memory cards and
+# some external drives keep them to the nearest two seconds.
+MOVED_MTIME_SLACK = 2.5
+# A folder holding at least this share of the scored photographs is the same
+# library in a new place. Less, and it is another one, or a typing mistake.
+MOVED_LIBRARY_SHARE = 0.5
 # What the save button on a Ghost page made with --show-hidden downloads. A browser adds ' (1)' to a
 # second copy, so anything of this shape is taken. Renamed once it has been used.
 WEB_HIDES_GLOB = "psc-web-hidden*.json"
@@ -558,6 +574,7 @@ CLIP_EMBED_DIM = 768   # ViT-L/14 projection width; the LAION head's input size
 # Small helpers
 # ---------------------------------------------------------------------------
 
+MAX_WORKERS = 8            # photographs prepared at a time, at most, unless --workers says more
 LOG_DIR = "logs"           # in the output folder: one file per run
 LOGS_KEPT = 20
 _log_file = None
@@ -696,6 +713,22 @@ def format_duration(seconds: float) -> str:
     return f"{s} s"
 
 
+# The steps of scoring, in the order the summary lists them.
+PART_READ = "Reading photos"
+PART_VIDEO = "Sampling videos"
+PART_SAVE_IMAGES = "Previews and thumbs"
+PART_MEASURE = "Blur and exposure"
+PART_RESIZE = "Resizing for models"
+PART_WAIT = "Waiting for photos"
+PART_CLIP_PREP = "Preparing for CLIP"
+PART_CLIP = "CLIP"
+PART_MUSIQ = "MUSIQ"
+PART_SAVE_SCORES = "Saving scores"
+# Photographs are prepared several at a time, while the models score one at a time.
+PREPARING_PARTS = (PART_READ, PART_VIDEO, PART_SAVE_IMAGES, PART_MEASURE, PART_RESIZE)
+SCORING_PARTS = (PART_WAIT, PART_CLIP_PREP, PART_CLIP, PART_MUSIQ, PART_SAVE_SCORES)
+
+
 class RunSummary:
     """
     Times each stage of a run and prints what ran on what, and for how long,
@@ -709,6 +742,9 @@ class RunSummary:
         self.stages = []          # [label, seconds, note]
         self.scored = 0           # images scored, counting each video frame
         self.scoring_secs = 0.0   # time spent scoring them, models already loaded
+        self.parts = {}           # step of scoring -> [seconds, seconds of it on the CPU]
+        self.workers = 0          # how many photographs are prepared at a time
+        self._lock = threading.Lock()
 
     def stage(self, label: str):
         """Time a stage: `with RUN.stage("Reports"): ...`"""
@@ -726,6 +762,50 @@ class RunSummary:
                 return False
         return _Stage()
 
+    @contextlib.contextmanager
+    def part(self, label: str):
+        """Time one step of scoring, added up over every image: `with RUN.part("MUSIQ"): ...`"""
+        wall, cpu = time.perf_counter(), time.thread_time()
+        try:
+            yield
+        finally:
+            wall, cpu = time.perf_counter() - wall, time.thread_time() - cpu
+            with self._lock:
+                entry = self.parts.setdefault(label, [0.0, 0.0])
+                entry[0] += wall
+                entry[1] += cpu
+
+    def part_lines(self, stage_secs: float) -> list[str]:
+        """Where the scoring time went, a line per step."""
+        def line(label, secs, total, note="", indent=4):
+            return (f"{'':{indent}}{label:<{26 - indent}}{format_duration(secs):>14}  "
+                    f"{100 * secs / max(total, 1e-6):3.0f}%" + (f"   {note}" if note else ""))
+
+        mine = {p: v[0] for p, v in self.parts.items() if p in SCORING_PARTS}
+        # Stopped partway through an image, its steps are timed but it is not counted.
+        scoring = max(self.scoring_secs, sum(mine.values()))
+        total = max(stage_secs, scoring)
+        out = [line("Getting ready", total - scoring, total, "finding files, loading models")]
+        out += [line(p, mine[p], total) for p in SCORING_PARTS if p in mine]
+        out.append(line("Everything else", scoring - sum(mine.values()), total))
+
+        theirs = {p: self.parts[p] for p in PREPARING_PARTS if p in self.parts}
+        work = sum(secs for secs, _ in theirs.values())
+        if work:
+            out.append("    Meanwhile, preparing photos: " + (
+                f"about {format_duration(work / self.workers)} for each of {self.workers} workers"
+                if self.workers > 1 else format_duration(work)))
+            if self.workers > 1:
+                out.append(f"      (the times below are all {self.workers} added together)")
+        for p, (secs, cpu) in theirs.items():
+            # Time that passed without the processor working went to the drive, to
+            # whatever scans files as they are opened, or to waiting for a turn.
+            idle = format_duration(max(secs - cpu, 0.0))
+            out.append(line(p, secs, work, f"about {idle} of it waiting for the drive"
+                            + (" or the processor" if self.workers > 1 else "")
+                            if p == PART_READ else "", indent=6))
+        return out
+
     def drop(self, label: str) -> None:
         """Leave a stage out of the summary - it turned out to have nothing to do."""
         self.stages = [st for st in self.stages if st[0] != label]
@@ -740,6 +820,9 @@ class RunSummary:
         log(f"Total runtime: {format_duration(total)}" + (" (stopped early)" if stopped else ""))
         for label, secs, note in self.stages:
             log(f"  {label:<14}{format_duration(secs):>16}" + (f"   {note}" if note else ""))
+            if label == "Scoring" and self.scored and self.parts:
+                for line in self.part_lines(secs):
+                    log(line)
         log(rule)
 
 
@@ -824,8 +907,12 @@ def download_verified(url: str, dest: Path, expected_sha256: str,
     if scheme not in DOWNLOAD_SCHEMES:
         raise ValueError(f"refusing to download over {scheme!r}")
 
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    tmp.unlink(missing_ok=True)
+    # A name of its own, since two runs can be fetching the same file.
+    for old in dest.parent.glob(f"{dest.name}*.part"):
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > 86400:
+                old.unlink()            # left by a run that was cut short
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}-{secrets.token_hex(3)}.part")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "photo-scout"})
         # The scheme was checked above, which is what B310 asks for.
@@ -852,7 +939,12 @@ def download_verified(url: str, dest: Path, expected_sha256: str,
                 f"what is being served is not what this script was written "
                 f"against. If upstream has legitimately republished it, set "
                 f"{override} to the new digest.")
-        tmp.replace(dest)
+        try:
+            tmp.replace(dest)
+        except PermissionError:
+            # Windows won't replace a file another run has just fetched and opened.
+            if not dest.exists() or sha256_file(dest) != expected_sha256:
+                raise
     except (OSError, http.client.HTTPException) as exc:
         raise ModelUnavailable(f"could not download {url}\n  {exc}") from exc
     finally:
@@ -1899,17 +1991,21 @@ class Scorer:
         out: dict = {}
 
         with torch.no_grad():
-            inputs = self.clip_proc(images=img, return_tensors="pt").to(self.device)
-            feats = clip_features(self.clip.get_image_features(**inputs), CLIP_EMBED_DIM)
-            feats_n = feats / feats.norm(dim=-1, keepdim=True)
+            with RUN.part(PART_CLIP_PREP):
+                inputs = self.clip_proc(images=img, return_tensors="pt").to(self.device)
+            # The GPU works in the background, so the clock stops only once the
+            # results are back (.item() and .cpu() wait for them).
+            with RUN.part(PART_CLIP):
+                feats = clip_features(self.clip.get_image_features(**inputs), CLIP_EMBED_DIM)
+                feats_n = feats / feats.norm(dim=-1, keepdim=True)
 
-            # --- Aesthetic -------------------------------------------------
-            out["laion_raw"] = float(self.aesthetic_head(feats_n.float()).item())
+                # --- Aesthetic ---------------------------------------------
+                out["laion_raw"] = float(self.aesthetic_head(feats_n.float()).item())
 
-            # --- Subject match ---------------------------------------------
-            # Cosine similarities, temperature-scaled into a distribution.
-            sims = (feats_n @ self.text_features.T).squeeze(0)
-            probs = (sims * 100.0).softmax(dim=-1).cpu().numpy()
+                # --- Subject match -----------------------------------------
+                # Cosine similarities, temperature-scaled into a distribution.
+                sims = (feats_n @ self.text_features.T).squeeze(0)
+                probs = (sims * 100.0).softmax(dim=-1).cpu().numpy()
 
             best_primary = best_secondary = 0.0
             best_label = ""
@@ -1936,7 +2032,8 @@ class Scorer:
             out["subject_label"] = best_label
             out["subject_tier"] = best_tier
 
-        out["musiq_raw"] = musiq_score(self.musiq, detail if detail is not None else img)
+        with RUN.part(PART_MUSIQ):
+            out["musiq_raw"] = musiq_score(self.musiq, detail if detail is not None else img)
         return out
 
 
@@ -2114,15 +2211,17 @@ def hide_keys(raw: dict) -> set[str]:
     return {p for p in raw.get(HIDDEN_KEY, []) if isinstance(p, str)}
 
 
-def photo_id_for(rel_path: str) -> str:
+def photo_id_for(rel_path: str, code: str = "") -> str:
     """
     Stable 16-hex-character public identifier for a photograph.
 
     Normalized to forward slashes and lower case so a Windows-scored library and
-    a Linux-scored one produce identical ids for the same photograph.
+    a Linux-scored one produce identical ids for the same photograph. code is the
+    library's own. Use Library.photo_id(), which knows it, and knows what was
+    renamed.
     """
-    norm = rel_path.replace("\\", "/").strip("/").lower()
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    norm = rel_key(rel_path)
+    return hashlib.sha256((f"{code}\n{norm}" if code else norm).encode("utf-8")).hexdigest()[:16]
 
 
 def import_web_hides(out_dir: Path, rows) -> None:
@@ -2138,7 +2237,8 @@ def import_web_hides(out_dir: Path, rows) -> None:
                    key=lambda f: f.stat().st_mtime)
     if not found:
         return
-    by_id = {photo_id_for(r["rel_path"] or r["filename"] or r["path"]): r["path"] for r in rows}
+    ids = load_library(out_dir)
+    by_id = {ids.photo_id(r["rel_path"] or r["filename"] or r["path"]): r["path"] for r in rows}
     raw = read_tags_file(out_dir)
     keys, unhidden = hide_keys(raw), load_unhidden(out_dir)
     used = []
@@ -2163,10 +2263,7 @@ def import_web_hides(out_dir: Path, rows) -> None:
     if not used:
         return
     raw[HIDDEN_KEY] = sorted(keys)
-    # Written beside it and swapped in, so a crash cannot leave half a file.
-    fresh = out_dir / (TAGS_FILE + ".new")
-    fresh.write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(fresh, out_dir / TAGS_FILE)
+    write_json(out_dir / TAGS_FILE, raw)
     hidden, returned = load_hide_record(out_dir)
     save_hide_record(out_dir, hidden, returned, unhidden)
     for f in used:
@@ -2238,7 +2335,7 @@ def current_hide_keys(out_dir: Path) -> set[str]:
 
 
 def note_moved(keys: set[str]) -> None:
-    """Say so when a hidden photograph has moved: its tag does not follow it."""
+    """Say so when a hidden photograph is gone and no scan has found it elsewhere."""
     gone = 0
     for k in keys:
         real = Path(split_virtual_path(k)[0])
@@ -2249,8 +2346,8 @@ def note_moved(keys: set[str]) -> None:
             pass
     if gone:
         log(f"Note:      {gone} hidden photograph(s) in {TAGS_FILE} are no longer "
-            f"where they were. If you moved or renamed them, hide them again: it "
-            f"goes by the old location.")
+            f"where they were. If you moved or renamed them, run Photo Scout without "
+            f"--report-only to look for them, and hide any it doesn't find again.")
 
 
 def load_tags(out_dir: Path) -> dict:
@@ -2532,6 +2629,500 @@ def auto_calibrate(cache: "Cache", out_dir: Path, previous: Optional[dict]) -> b
 
 
 # ---------------------------------------------------------------------------
+# STAGE 4c - Which photograph is which, when files move.
+#
+# A photograph is known by its path: in the database, in tags.json, and to the
+# public by an id made from its path inside the library. Renaming a file would
+# therefore lose its scores, its tags, whether it is hidden, and its hearts.
+# library.json remembers what this library is and what has moved in it, and the
+# code below carries the rest over. Nothing here writes to the library itself.
+# ---------------------------------------------------------------------------
+
+class LibraryUnreadable(Exception):
+    """library.json is there but cannot be read, so the public ids are unknown."""
+
+
+def rel_key(rel_path: str) -> str:
+    """A path inside the library, spelled one way on every system."""
+    return rel_path.replace("\\", "/").strip("/").lower()
+
+
+class Library:
+    """
+    What library.json holds. Kept by --reset, like tags.json.
+
+    code     makes this library's public ids its own, so that 2024/IMG_0001.jpg in
+             two libraries is two photographs. Empty for a library from before
+             there were codes, whose published ids must stay as they are.
+    ids      path now -> the path its id was made from, for photographs renamed.
+    moved    path before -> path now, to follow tags saved with the old one.
+    was_at   folders the whole library has been in before.
+    """
+
+    def __init__(self, out_dir: Path, code: str = "", ids: Optional[dict] = None,
+                 moved: Optional[dict] = None, was_at: Optional[list] = None):
+        self.file = out_dir / LIBRARY_FILE
+        self.code, self.ids = code, dict(ids or {})
+        self.moved, self.was_at = dict(moved or {}), list(was_at or [])
+        self._taken = set(self.ids.values())
+
+    def _origin(self, key: str) -> str:
+        if key in self.ids:
+            return self.ids[key]
+        # Another photograph was here first and took its id along when it was
+        # renamed, so the one here now needs an id of its own.
+        n, origin = 2, key
+        while origin in self._taken:
+            origin, n = f"{key}#{n}", n + 1
+        return origin
+
+    def photo_id(self, rel_path: str) -> str:
+        """The public id of a photograph, or of a sampled frame, from its path in the library."""
+        real = split_virtual_path(rel_path)[0]
+        return photo_id_for(self._origin(rel_key(real)) + rel_path[len(real):], self.code)
+
+    def rename(self, pairs: dict[str, str]) -> None:
+        """Note photographs as renamed, all at once: path in the library before -> now."""
+        origins = {rel_key(new): self._origin(rel_key(old)) for old, new in pairs.items()}
+        now = {rel_key(old): new for old, new in pairs.items()}
+        for key in now:
+            self.ids.pop(key, None)
+        self.ids.update(origins)
+        self.moved = {was: now.get(rel_key(at), at) for was, at in self.moved.items()} | now
+        for was in [w for w, at in self.moved.items() if w == rel_key(at)]:
+            del self.moved[was]         # back where it started
+        self._taken = set(self.ids.values())
+
+    def note_home(self, was: Path, now: Path) -> None:
+        """The whole library has gone from one folder to another."""
+        self.was_at = [w for w in self.was_at if w not in (str(was), str(now))] + [str(was)]
+
+    def save(self) -> None:
+        write_json(self.file, {
+            "_about": "Keep this file. It ties your photographs to their hearts and uploads on "
+                      "Ghost, and follows the ones you rename. Scoring the same library on another "
+                      "computer? Copy it to the output folder there before the first run.",
+            "code": self.code, "ids": self.ids, "moved": self.moved, "was_at": self.was_at})
+
+
+def load_library(out_dir: Path) -> Library:
+    """library.json, or the ids used before there was one. Raises LibraryUnreadable."""
+    path = out_dir / LIBRARY_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        code, ids, moved, was_at = raw["code"], raw["ids"], raw["moved"], raw["was_at"]
+        if not (isinstance(code, str) and isinstance(was_at, list)
+                and all(isinstance(x, str) for d in (ids, moved) for kv in d.items() for x in kv)):
+            raise ValueError("not what Photo Scout wrote")
+    except FileNotFoundError:
+        return Library(out_dir)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise LibraryUnreadable(f"Could not read {LIBRARY_FILE} in {out_dir} ({exc!r})") from exc
+    return Library(out_dir, code, ids, moved, [str(w) for w in was_at])
+
+
+def explain_library_unreadable(exc: LibraryUnreadable) -> None:
+    log(f"ERROR: {exc}.")
+    log("       Nothing was changed. It ties your photographs to their hearts and uploads on")
+    log("       Ghost. Put a good copy back from a backup if you have one. If you have never")
+    log("       published this library to Ghost, you can delete the file instead.")
+
+
+def write_json(path: Path, data) -> None:
+    """Written beside it and swapped in, so a crash cannot leave half a file."""
+    fresh = path.with_name(path.name + ".new")
+    fresh.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(fresh, path)
+
+
+def rewrite_keys(out_dir: Path, new_path) -> int:
+    """
+    Carry tags, and what is hidden, to where the photographs are now.
+
+    new_path(path) gives the new path of a photograph, or the same one. Returns
+    how many entries changed. Raises TagsUnreadable, before changing anything.
+    """
+    def follow(key: str) -> str:
+        real = split_virtual_path(key)[0]
+        return new_path(real) + key[len(real):]
+
+    raw = read_tags_file(out_dir)
+    changed, tags = 0, {}
+    for key, value in raw.items():
+        if key == HIDDEN_KEY:
+            paths = [follow(p) if isinstance(p, str) else p for p in value]
+            changed += sum(a != b for a, b in zip(paths, value))
+            tags[key] = list(dict.fromkeys(paths)) if all(isinstance(p, str) for p in paths) else paths
+            continue
+        at = follow(key)
+        changed += at != key
+        if isinstance(tags.get(at), list) and isinstance(value, list):
+            value = tags[at] + [v for v in value if v not in tags[at]]
+        tags[at] = value
+    hidden, returned = load_hide_record(out_dir)
+    unhidden = load_unhidden(out_dir)
+    record = [{follow(p) for p in paths} for paths in (hidden, returned, unhidden)]
+    if record != [hidden, returned, unhidden]:
+        save_hide_record(out_dir, *record)
+    if changed:
+        write_json(out_dir / TAGS_FILE, tags)
+    return changed
+
+
+def follow_tags(out_dir: Path, root: Path, library: Library, here: set[str]) -> None:
+    """
+    Bring tags saved under an old path up to date: a browser still showing an
+    earlier report saves them that way. here has the paths that are in use now,
+    which are always taken at their word.
+    """
+    if not (library.moved or library.was_at):
+        return
+    now = folder_prefix(root)
+    homes = [now] + sorted((folder_prefix(w) for w in library.was_at), key=len, reverse=True)
+
+    def new_path(path: str) -> str:
+        if path in here:
+            return path
+        for home in homes:
+            if path.startswith(home):
+                rel = path[len(home):]
+                return now + (rel if now + rel in here else library.moved.get(rel_key(rel), rel))
+        return path
+
+    try:
+        n = rewrite_keys(out_dir, new_path)
+    except TagsUnreadable:
+        return                          # whatever reads it next says so
+    if n:
+        log(f"Tags:      {n} entr{'y' if n == 1 else 'ies'} in {TAGS_FILE} brought up to date "
+            "with where the photographs are now")
+
+
+def folder_prefix(folder) -> str:
+    """A folder with its separator at the end, as the start of every path in it."""
+    text = str(folder)
+    return text if text.endswith(("/", "\\")) else text + os.sep
+
+
+@dataclass
+class Scored:
+    """One file the database has results for: a photograph, or a clip with its frames."""
+    path: str
+    rel: str
+    mtime: float
+    size: int
+    phash: int
+    video: bool
+
+
+def scored_files(rows) -> dict[str, Scored]:
+    """The files behind these rows. One that could not be scored has nothing to keep."""
+    out = {}
+    for r in rows:
+        if r["error"] is None:
+            path = r["source_video"] or r["path"]
+            out.setdefault(path, Scored(
+                path, split_virtual_path(r["rel_path"] or "")[0], r["mtime"] or 0.0,
+                r["size"] or 0, int(r["phash"], 16) if r["phash"] else 0, bool(r["source_video"])))
+    return out
+
+
+def same_parts(a: str, b: str) -> int:
+    """How many names two paths share, counting back from the file name."""
+    n = 0
+    for x, y in zip(reversed(rel_key(a).split("/")), reversed(rel_key(b).split("/"))):
+        if x != y:
+            break
+        n += 1
+    return n
+
+
+def match_moved(lost: list[Scored], found: list[tuple[Path, str, os.stat_result]],
+                new_dates: bool) -> tuple[list[tuple], int]:
+    """
+    Pair files that went missing with files that turned up.
+
+    A rename keeps a file's size and modified time. Copying to another drive can
+    lose the time, so after a whole library has moved (new_dates) the same size
+    under the same name will do. Where several would fit, the one that shares
+    most of its path wins, and a tie is left alone: a wrong guess would hand one
+    photograph's hearts to another. Returns the pairs, and how many were ties.
+    """
+    by_size: dict[int, list[Scored]] = {}
+    for s in lost:
+        by_size.setdefault(s.size, []).append(s)
+    links = []
+    for i, (p, rel, st) in enumerate(found):
+        for s in by_size.get(st.st_size, ()):
+            dated = abs(s.mtime - st.st_mtime) < MOVED_MTIME_SLACK
+            named = new_dates and not s.video and s.path != str(p) \
+                and Path(s.path).name.lower() == p.name.lower()
+            if s.video == is_video(p) and (dated or named or (new_dates and s.path == str(p))):
+                links.append(((dated, same_parts(s.rel, rel)), i, s))
+    links.sort(key=lambda x: x[0], reverse=True)
+    pairs, ties, used_i, used_s = [], set(), set(), set()
+    at = 0
+    while at < len(links):
+        # Everything that fits equally well, less what is already settled.
+        rank = links[at][0]
+        level = []
+        while at < len(links) and links[at][0] == rank:
+            level.append(links[at])
+            at += 1
+        level = [x for x in level if x[1] not in used_i and x[2].path not in used_s]
+        for _, i, s in level:
+            if (sum(x[1] == i for x in level) > 1) or (sum(x[2].path == s.path for x in level) > 1):
+                ties.add(i)
+            else:
+                pairs.append((s, *found[i], rank[0]))
+            used_i.add(i)
+            used_s.add(s.path)
+    return pairs, len(ties)
+
+
+def same_picture(s: Scored, p: Path, dated: bool) -> bool:
+    """Whether the file really holds the photograph that was scored."""
+    try:
+        seen = perceptual_hash(scoring_canvas(load_image(p, max(PREVIEW_SIZE, BLUR_SIZE))))
+    except Exception:
+        return False                    # scoring it says what is wrong with it
+    return hamming64(seen, s.phash) <= (PHASH_HAMMING_THRESHOLD if dated else 0)
+
+
+def still_gone(old: str, new: Path) -> bool:
+    """
+    Whether a photograph has left its old path. Windows and macOS find IMG.jpg
+    when asked for img.JPG, so a change of case alone looks like both are there.
+    """
+    try:
+        if not os.path.exists(old):
+            return True
+        return old != str(new) and old.casefold() == str(new).casefold() and os.path.samefile(old, new)
+    except OSError:
+        return False                    # unreadable is not the same as gone
+
+
+class Stopped(Exception):
+    """The answer was no. Nothing has been changed."""
+
+
+def ask(question: str) -> Optional[str]:
+    """What was typed, or None with nobody at the keyboard."""
+    try:
+        return input(question).strip().lower()
+    except EOFError:
+        return None
+
+
+def follow_renames(cache: "Cache", out_dir: Path, root: Path, paths: list[Path],
+                   new_dates: bool = False, yes: bool = False,
+                   workers: int = 1) -> dict[Path, os.stat_result]:
+    """
+    Recognize photographs that were renamed or moved inside the library since
+    they were scored, and carry everything about them to their new path.
+
+    paths is every photograph and clip there now. Returns what it learned about
+    each, so that nobody has to ask the drive twice. Asks first, unless yes.
+    Raises Stopped if the answer is no.
+    """
+    rows = cache.all_rows()
+    known = scored_files(rows)
+    in_db = {r["source_video"] or r["path"] for r in rows}
+    stats, found, settled = {}, [], set()
+    for p in paths:
+        try:
+            st = stats[p] = p.stat()
+        except OSError:
+            continue                    # the scan that follows says so
+        s = known.get(str(p))
+        if s and s.size == st.st_size and abs(s.mtime - st.st_mtime) < 1.0:
+            settled.add(s.path)
+        elif s or str(p) not in in_db:
+            found.append((p, str(p.relative_to(root)), st))
+    if not found or not known:
+        return stats
+
+    here = {str(p) for p in stats}
+    names = {str(p).casefold(): p for p, _, _ in found}
+    lost = [s for s in known.values() if s.path not in settled
+            and (s.path in here or still_gone(s.path, names.get(s.path.casefold(), root)))]
+    matches, ties = match_moved(lost, found, new_dates)
+    check = [m for m in matches if not m[0].video and not (m[4] and m[0].path == str(m[1]))]
+    if len(check) >= 50:
+        log(f"Renamed:   checking {len(check):,} photographs that look like ones scored before")
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        right = pool.map(lambda m: same_picture(m[0], m[1], m[4]), check)
+        wrong = {m[0].path for m, ok in zip(check, right) if not ok}
+    matches = [m for m in matches if m[0].path not in wrong]
+    if ties:
+        log(f"Note:      {ties} photograph(s) could each be one of several scored before, all the "
+            "same file, so they are treated as new.")
+    if not matches:
+        return stats
+
+    moves = [Move(s, str(p), rel, st.st_mtime) for s, p, rel, st, _ in matches]
+    renamed = [m for m in moves if m.was.path != m.path]
+    if renamed:
+        log(f"Renamed:   {len(renamed):,} photograph(s) and clip(s) scored before are in a new place:")
+        folders: dict[tuple[str, str], int] = {}
+        for m in renamed:
+            pair = (str(Path(m.was.rel).parent), str(Path(m.rel).parent))
+            if pair[0] == pair[1]:
+                pair = (m.was.rel, m.rel)
+            folders[pair] = folders.get(pair, 0) + 1
+        for (a, b), n in sorted(folders.items())[:10]:
+            log(f"             {a}  ->  {b}" + (f"  ({n})" if n > 1 else ""))
+        if len(folders) > 10:
+            log(f"             and {len(folders) - 10} more")
+        if not yes:
+            answer = ask("Type 'yes' to keep their scores, tags and hearts, 'new' to score them as new "
+                         "photographs, or anything else to stop: ")
+            if answer == "new":
+                log("           Treated as new, as you asked. Hide any that should be hidden again.")
+                moves, renamed = [m for m in moves if m.was.path == m.path], []
+            elif answer != "yes":
+                if answer is None:
+                    log("           Nobody is here to answer. Add --yes to keep their scores, tags and "
+                        "hearts without being asked.")
+                raise Stopped
+        # Stops here, before anything has changed, if tags.json cannot be read:
+        # what it hides would come out of hiding.
+        read_tags_file(out_dir)
+    to = {m.was.path: m.path for m in renamed}
+
+    def files_too():
+        if renamed:
+            library = load_library(out_dir)
+            library.rename({m.was.rel: m.rel for m in renamed})
+            rewrite_keys(out_dir, lambda path: to.get(path, path))
+            library.save()
+    move_rows(cache, out_dir, moves, files_too)
+    if renamed:
+        log("           Done. Their scores, tags and hearts are kept.")
+    return stats
+
+
+@dataclass
+class Move:
+    """One scored file, and the path, path in the library and time it has now."""
+    was: Scored
+    path: str
+    rel: str
+    mtime: float
+
+
+def move_rows(cache: "Cache", out_dir: Path, moves: list[Move], files_too=lambda: None) -> None:
+    """
+    Give scored photographs new paths, with their thumbnails, previews and stills.
+
+    All at once, because photographs can trade names. The pictures go first: if
+    it is cut short, the next run does it again and finds them already there.
+    files_too then writes what belongs with the new paths, and only after it has
+    does the database keep them, so that neither is ahead of the other.
+    """
+    by_file: dict[str, list[sqlite3.Row]] = {}
+    for r in cache.all_rows():
+        by_file.setdefault(r["source_video"] or r["path"], []).append(r)
+    path_of, updates, files = {}, [], []
+    for m in moves:
+        name = Path(m.path).name
+        folder = str(Path(m.rel).parent)
+        for r in by_file.get(m.was.path, ()):
+            tail = r["path"][len(m.was.path):]          # #t=3.000, on a frame
+            path = path_of[r["path"]] = m.path + tail
+            still = r["extracted_path"]
+            if still and m.was.video:
+                dest = str(still_path(out_dir, m.path, m.mtime, r["timestamp_s"] or 0.0,
+                                      r["composite"], Path(still).suffix[1:]))
+                files.append((Path(still), Path(dest)))
+                still = dest
+            for sub in ("thumbs", "previews"):
+                files.append((out_dir / sub / thumb_name(r["path"]), out_dir / sub / thumb_name(path)))
+            updates.append((path, m.rel + tail, folder if folder != "." else "(root)",
+                            f"{name} @ {hhmmss(r['timestamp_s'])}" if m.was.video else name,
+                            m.mtime, m.path if m.was.video else None, still, r["path"]))
+    move_files(files)
+    cache.move(updates, path_of, {m.was.path: (m.path, m.mtime) for m in moves})
+    files_too()
+    cache.commit()
+
+
+def move_files(files: list[tuple[Path, Path]]) -> None:
+    """Rename files of ours, where they exist, even when they trade names."""
+    files = [(a, b) for a, b in files if a != b]
+    sources = {a for a, _ in files}
+    waiting, stuck = [], 0
+    for a, b in files:
+        try:
+            if a.exists():
+                b.parent.mkdir(parents=True, exist_ok=True)
+                to = b.with_name(b.name + ".moving") if b in sources else b
+                os.replace(a, to)
+                if to != b:
+                    waiting.append((to, b))
+        except OSError:
+            stuck += 1
+    for a, b in waiting:
+        try:
+            os.replace(a, b)
+        except OSError:
+            stuck += 1
+    for folder in {a.parent for a in sources if a.parent.parent.name == "extracted_stills"}:
+        with contextlib.suppress(OSError):
+            folder.rmdir()              # only if it is empty
+    if stuck:
+        log(f"WARNING:   {stuck} thumbnails, previews or stills could not be renamed - is one "
+            "open in another program? Run --rescore on that folder to make them again.")
+
+
+def found_at(out_dir: Path, root: Path) -> tuple[int, int]:
+    """How many of the files scored in out_dir are under root, and how many there are."""
+    try:
+        with contextlib.closing(sqlite3.connect(out_dir / "scores.sqlite3")) as conn:
+            conn.row_factory = sqlite3.Row
+            known = scored_files(conn.execute(
+                "SELECT path, rel_path, mtime, size, phash, error, source_video FROM photos"))
+    except sqlite3.Error:
+        return 0, 0
+    there: dict[int, list] = {}
+    for p in iter_media(root, None, quiet=True):
+        with contextlib.suppress(OSError):
+            st = p.stat()
+            there.setdefault(st.st_size, []).append((st.st_mtime, p.name.lower()))
+    return sum(any(abs(t - s.mtime) < MOVED_MTIME_SLACK or n == Path(s.path).name.lower()
+                   for t, n in there.get(s.size, ())) for s in known.values()), len(known)
+
+
+def still_there(out_dir: Path) -> bool:
+    """Whether any scored photograph is still where it was scored."""
+    with contextlib.closing(sqlite3.connect(out_dir / "scores.sqlite3")) as conn:
+        conn.row_factory = sqlite3.Row
+        for r in conn.execute("SELECT path, source_video FROM photos"):
+            with contextlib.suppress(OSError):
+                if Path(r["source_video"] or r["path"]).exists():
+                    return True
+    return False
+
+
+def move_library(cache: "Cache", out_dir: Path, was: Path, root: Path, library: Library) -> None:
+    """The whole library is in another folder now: every path in it starts differently."""
+    library.note_home(was, root)
+    library.save()
+    files = {}
+    for r in cache.all_rows():          # those with errors as well, or two libraries would be left
+        if library_root(r) is None:
+            continue
+        path = r["source_video"] or r["path"]
+        files.setdefault(path, Scored(path, split_virtual_path(r["rel_path"] or "")[0],
+                                      r["mtime"] or 0.0, r["size"] or 0, 0, bool(r["source_video"])))
+    log(f"Moved:     from {was} to {root}")
+    log(f"           Updating {len(files):,} photographs and clips. This can take a minute.")
+    move_rows(cache, out_dir, [Move(s, folder_prefix(root) + s.rel, s.rel, s.mtime)
+                               for s in files.values()])
+    log("           Done. Their scores, tags and hearts are kept.")
+
+
+# ---------------------------------------------------------------------------
 # STAGE 5 - Resume cache. Re-running skips anything already scored.
 # ---------------------------------------------------------------------------
 
@@ -2708,6 +3299,31 @@ class Cache:
             (composite, verdict, note, path),
         )
 
+    def move(self, updates: list[tuple], path_of: dict[str, str],
+             clips: dict[str, tuple[str, float]]) -> None:
+        """
+        Put rows under new paths, all at once. updates has the new path, rel_path,
+        folder, filename, mtime, source_video and extracted_path, then the old
+        path; path_of is old path -> new; clips is old file -> (new file, mtime).
+        Not committed.
+        """
+        dups = [(path_of[r["dup_of"]], path_of.get(r["path"], r["path"])) for r in self.conn.execute(
+            "SELECT path, dup_of FROM photos WHERE dup_of IS NOT NULL") if r["dup_of"] in path_of]
+        # Out of the way first, since one photograph can have another's old path.
+        self.conn.executemany("UPDATE photos SET path = '*moving*' || path WHERE path = ?",
+                              [(u[-1],) for u in updates])
+        for file, _ in clips.values():
+            self.forget_video(file)     # what was there is not there now
+        self.conn.executemany(
+            "UPDATE photos SET path = ?, rel_path = ?, folder = ?, filename = ?, mtime = ?, "
+            "source_video = ?, extracted_path = ? WHERE path = '*moving*' || ?", updates)
+        self.conn.executemany("UPDATE photos SET dup_of = ? WHERE path = ?", dups)
+        lengths = [(new, mtime, r["size"], r["duration"]) for old, (new, mtime) in clips.items()
+                   for r in self.conn.execute("SELECT * FROM clip_durations WHERE path = ?", (old,))]
+        self.conn.executemany("DELETE FROM clip_durations WHERE path = ?", [(old,) for old in clips])
+        self.conn.executemany("INSERT OR REPLACE INTO clip_durations (path, mtime, size, duration) "
+                              "VALUES (?,?,?,?)", lengths)
+
     def set_extracted(self, path: str, dest: Optional[str]) -> None:
         self.conn.execute("UPDATE photos SET extracted_path = ? WHERE path = ?", (dest, path))
 
@@ -2741,7 +3357,8 @@ class Cache:
 # STAGE 6 - Walk, score, dedupe
 # ---------------------------------------------------------------------------
 
-def iter_media(root: Path, only_folder: Optional[str], include_video: bool = True) -> Iterable[Path]:
+def iter_media(root: Path, only_folder: Optional[str], include_video: bool = True,
+               quiet: bool = False) -> Iterable[Path]:
     """Walk for stills and video together - one pass over the library."""
     wanted = MEDIA_EXTENSIONS if include_video else IMAGE_EXTENSIONS
     base = root / only_folder if only_folder else root
@@ -2754,7 +3371,7 @@ def iter_media(root: Path, only_folder: Optional[str], include_video: bool = Tru
         if "pyvenv.cfg" in filenames:
             venv_dirs = [d for d in dirnames if d.lower() in VENV_SUBDIRS]
             if venv_dirs:
-                if not warned_venv:
+                if not warned_venv and not quiet:
                     log(f"Note: a Python virtual environment lives in {dirpath} - "
                         f"skipping {', '.join(sorted(venv_dirs))} so package assets "
                         f"aren't scored as photographs.")
@@ -2765,11 +3382,11 @@ def iter_media(root: Path, only_folder: Optional[str], include_video: bool = Tru
         # alone scored. The report also filters on the path (see build_reports),
         # which is what makes hiding work on photographs scored earlier.
         hidden = [d for d in dirnames if d.strip().lower() == HIDE_DIR_NAME]
-        if hidden:
+        if hidden and not quiet:
             for d in hidden:
                 log(f"Hidden:    skipping {Path(dirpath) / d} and everything in it")
         for d in dirnames:
-            if is_editor_cache_dir(d):
+            if is_editor_cache_dir(d) and not quiet:
                 log(f"Skipped:   {Path(dirpath) / d} (video editor cache)")
         dirnames[:] = [d for d in dirnames
                        if d.lower() not in SKIP_DIR_NAMES
@@ -2786,7 +3403,7 @@ def iter_media(root: Path, only_folder: Optional[str], include_video: bool = Tru
                     apple_double += 1
                     continue
                 yield Path(dirpath) / name
-    if apple_double:
+    if apple_double and not quiet:
         log(f"Skipped:   {apple_double} macOS metadata file(s) named '._...' - "
             "not photographs")
 
@@ -2817,10 +3434,12 @@ def thumb_name(path) -> str:
                         usedforsecurity=False).hexdigest()[:20] + ".jpg"
 
 
-def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
-               want_thumb: bool, want_preview: bool) -> None:
+def prepare(img: Image.Image, res: PhotoResult, out_dir: Path, want_thumb: bool,
+            want_preview: bool) -> tuple[Image.Image, Image.Image]:
     """
-    Run every measurement on one decoded image and write its derivatives.
+    Run every measurement on one decoded image that needs no model, and write its
+    derivatives. Returns the two images the models read. Several run at once, so
+    it touches nothing shared.
 
     `img` arrives at PREVIEW_SIZE or more, so the lightbox has something worth
     looking at and slight blur is still visible to edge_widths().
@@ -2828,10 +3447,11 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     DETAIL_SIZE one. Both are made here, so every measurement is the same with
     or without previews.
     """
-    if want_preview:
-        make_preview(img, out_dir / "previews" / thumb_name(res.path))
-    if want_thumb:
-        make_thumb(img, out_dir / "thumbs" / thumb_name(res.path))
+    with RUN.part(PART_SAVE_IMAGES):
+        if want_preview:
+            make_preview(img, out_dir / "previews" / thumb_name(res.path))
+        if want_thumb:
+            make_thumb(img, out_dir / "thumbs" / thumb_name(res.path))
 
     # --- Resolution is deliberately excluded from every measurement ---------
     # Each image below is normalized to the SAME canvas - longest side exactly
@@ -2851,14 +3471,8 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     # keep judging what they are actually good at - composition, light, blur,
     # exposure, subject.
     #
-    scoring = img
-    if max(img.size) > SCORING_SIZE:
-        scoring = img.copy()
-        scoring.thumbnail((SCORING_SIZE, SCORING_SIZE), Image.LANCZOS)
-    elif max(img.size) < SCORING_SIZE:
-        f = SCORING_SIZE / float(max(img.size))
-        scoring = img.resize((max(1, round(img.width * f)),
-                              max(1, round(img.height * f))), Image.LANCZOS)
+    with RUN.part(PART_RESIZE):
+        scoring, detail = scoring_canvas(img), detail_canvas(img)
 
     # img.info survives the copy/thumbnail above, but read it from the
     # original to be explicit about where the metadata came from.
@@ -2873,14 +3487,158 @@ def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
     native = img.info.get("psc_native")
     if native and not res.width:
         res.width, res.height = int(native[0]), int(native[1])
-    detail = detail_canvas(img)
-    res.phash = perceptual_hash(scoring)
-    res.sharpness = sharpness_variance(scoring)
-    raw = img.info.get("psc_blur")
-    res.edge_width, res.edge_uneven = edge_widths(img if raw is None else raw)
-    res.clip_hi, res.clip_lo = clipping_fraction(scoring)
-    res.__dict__.update(scorer.score(scoring, detail))
+    with RUN.part(PART_MEASURE):
+        res.phash = perceptual_hash(scoring)
+        res.sharpness = sharpness_variance(scoring)
+        raw = img.info.get("psc_blur")
+        res.edge_width, res.edge_uneven = edge_widths(img if raw is None else raw)
+        res.clip_hi, res.clip_lo = clipping_fraction(scoring)
+    return scoring, detail
+
+
+def _score_one(img: Image.Image, res: PhotoResult, scorer, out_dir: Path,
+               want_thumb: bool, want_preview: bool) -> None:
+    """Everything for one decoded image, start to finish."""
+    score_prepared(prepare(img, res, out_dir, want_thumb, want_preview), res, scorer)
+
+
+def score_prepared(ready: tuple[Image.Image, Image.Image], res: PhotoResult, scorer) -> None:
+    """The models' part, and the verdict. One at a time: they share the GPU."""
+    res.__dict__.update(scorer.score(*ready))
     compose(res)
+
+
+class TooSmall(Exception):
+    """Below the size floor, found out only by opening it. size is (width, height)."""
+
+    def __init__(self, size: tuple[int, int]):
+        super().__init__(size)
+        self.size = size
+
+
+def prepare_photo(p: Path, res: PhotoResult, out_dir: Path, min_edge: int, want_thumb: bool,
+                  want_preview: bool) -> tuple[Image.Image, Image.Image]:
+    """Open a photograph and prepare it. Raises TooSmall."""
+    with RUN.part(PART_READ):
+        img = load_image(p, max(PREVIEW_SIZE, BLUR_SIZE))
+    # Backstop for the formats read_dimensions() cannot measure without
+    # decoding - RAW, in practice. Reaching this is close to unheard of,
+    # but a decoded size is authoritative and costs nothing to check.
+    if below_size_floor(img.info.get("psc_native"), min_edge):
+        raise TooSmall(img.info["psc_native"])
+    return prepare(img, res, out_dir, want_thumb, want_preview)
+
+
+def prepare_frame(jpg: Path, res: PhotoResult, out_dir: Path, want_thumb: bool,
+                  want_preview: bool) -> tuple[Image.Image, Image.Image]:
+    """Open a frame sampled from a clip and prepare it."""
+    with RUN.part(PART_VIDEO):
+        img = open_image(jpg).convert("RGB")
+    return prepare(img, res, out_dir, want_thumb, want_preview)
+
+
+@dataclass
+class Sampled:
+    """A clip, measured and sampled."""
+    size: Optional[tuple[int, int]]
+    duration: Optional[float]
+    created: Optional[datetime]
+    frames: list
+
+
+def prepare_clip(p: Path, work_dir: Path, min_edge: int, every: float) -> Sampled:
+    """Sample a clip's frames into work_dir. Raises TooSmall."""
+    with RUN.part(PART_VIDEO):
+        # The clip's own resolution, not the downscaled proxy frames': an
+        # extracted still comes out at native size, so that is the number
+        # the floor should judge and the number worth reporting.
+        size = probe_video_size(p)
+        if below_size_floor(size, min_edge):
+            raise TooSmall(size)
+        # Once per clip, before the frames are sampled. Every frame is dated
+        # from this one reading plus its own offset.
+        return Sampled(size, probe_duration(p), probe_video_created(p),
+                       sample_video_frames(p, work_dir, every=every))
+
+
+def memory_gb() -> Optional[float]:
+    """How much memory the computer has, or None if it won't say."""
+    try:
+        if os.name != "nt":
+            return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2 ** 30
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = ([("length", ctypes.c_ulong), ("load", ctypes.c_ulong)]
+                        + [(f"n{i}", ctypes.c_ulonglong) for i in range(7)])
+        status = Status(length=ctypes.sizeof(Status))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.n0 / 2 ** 30
+    except (AttributeError, ValueError, OSError):
+        pass
+    return None
+
+
+def default_workers(device: Optional[str]) -> int:
+    """
+    How many photographs to prepare at a time on this computer.
+
+    Half of what the system calls processors is about one for each real core. A
+    large RAW file can take a gigabyte to open, so memory has a say as well. With
+    the models on the processor too, they are the slow part and need the cores.
+    """
+    n = min((os.cpu_count() or 2) // 2, MAX_WORKERS)
+    gb = memory_gb()
+    if gb:
+        n = min(n, int(gb // 2))
+    if device == "cpu":
+        n = min(n, 2)
+    return max(n, 1)
+
+
+def in_order(pool, calls: Iterable, ahead: int):
+    """
+    Run calls on the pool, and yield a future for each in the order given.
+
+    No more than `ahead` are started before their turn: finished photographs wait
+    in memory until the models get to them.
+    """
+    waiting = collections.deque()
+    calls = iter(calls)
+    try:
+        while True:
+            while len(waiting) < ahead and (call := next(calls, None)):
+                waiting.append(pool.submit(call))
+            if not waiting:
+                return
+            yield waiting.popleft()
+    finally:
+        for job in waiting:
+            job.cancel()
+
+
+def outcome(job):
+    """What a job returned or raised, once it is done."""
+    with RUN.part(PART_WAIT):
+        # A little at a time, because Windows holds Ctrl+C back during a long wait.
+        while not job.done():
+            concurrent.futures.wait([job], timeout=0.5)
+    return job.result()
+
+
+
+
+def scoring_canvas(img: Image.Image) -> Image.Image:
+    """The image at exactly SCORING_SIZE on its long side."""
+    if max(img.size) > SCORING_SIZE:
+        small = img.copy()
+        small.thumbnail((SCORING_SIZE, SCORING_SIZE), Image.LANCZOS)
+        return small
+    if max(img.size) < SCORING_SIZE:
+        f = SCORING_SIZE / float(max(img.size))
+        return img.resize((max(1, round(img.width * f)),
+                           max(1, round(img.height * f))), Image.LANCZOS)
+    return img
 
 
 def detail_canvas(img: Image.Image) -> Image.Image:
@@ -2892,7 +3650,8 @@ def detail_canvas(img: Image.Image) -> Image.Image:
                       Image.LANCZOS)
 
 
-def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
+def run_scoring(root: Path, out_dir: Path, cache: Cache, args,
+                library_moved: bool = False) -> None:
     include_video = not args.no_video
     paths = list(iter_media(root, args.folder, include_video=include_video))
     stills = [p for p in paths if not is_video(p)]
@@ -2920,11 +3679,16 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
 
     min_edge = args.min_edge
 
+    # Before anything is called new: a renamed photograph has its scores already.
+    # One yes covers a library that moved and whatever was renamed on the way.
+    stats = follow_renames(cache, out_dir, root, paths, new_dates=library_moved,
+                           yes=args.yes or library_moved, workers=args.workers or default_workers(None))
+
     todo = []
     too_small = 0
     for p in paths:
         try:
-            st = p.stat()
+            st = stats.get(p) or p.stat()
         except OSError as exc:
             log(f"  cannot stat {p}: {exc}")
             continue
@@ -2980,35 +3744,79 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
     scorer = Scorer(device=args.device, use_musiq=not args.no_musiq)
 
     frame_work = out_dir / "_frame_tmp"
+    workers = args.workers or default_workers(getattr(scorer, "device", None))
+    RUN.workers = workers
+    log(f"Preparing {workers} photograph{'s' if workers > 1 else ''} at a time")
+    pool = concurrent.futures.ThreadPoolExecutor(workers, thread_name_prefix="prepare")
+    try:
+        score_all(todo, root, out_dir, cache, scorer, args, pool, workers * 3, frame_work)
+    finally:
+        # What has started finishes first, so no file is left half written.
+        pool.shutdown(wait=True, cancel_futures=True)
+        # Sampled frames were only ever scoring proxies; the real stills come later.
+        if frame_work.exists():
+            import shutil as _sh
+            _sh.rmtree(frame_work, ignore_errors=True)
+
+
+def score_all(todo: list, root: Path, out_dir: Path, cache: Cache, scorer, args, pool,
+              ahead: int, frame_work: Path) -> None:
+    """
+    Score everything in todo, in order, writing each result to the database.
+
+    The pool reads and measures photographs ahead of time; the models and the
+    database are only ever used from here.
+    """
     started = time.time()
     units_done = 0  # counts scored images, so video clips advance it by their frame count
+    pictures = (not args.no_thumbs, not args.no_previews)
 
-    for i, (p, st) in enumerate(todo, 1):
+    def inside(p: Path) -> tuple[str, str]:
         rel = p.relative_to(root)
-        folder = str(rel.parent) if str(rel.parent) != "." else "(root)"
+        return str(rel), str(rel.parent) if str(rel.parent) != "." else "(root)"
 
-        # ---------------- video: expand into sampled frames -----------------
+    def start(item):
+        """The result a photograph will have, and the call that prepares it."""
+        i, (p, st) = item
         if is_video(p):
-            # The clip's own resolution, not the downscaled proxy frames': an
-            # extracted still comes out at native size, so that is the number
-            # the floor should judge and the number worth reporting.
-            vsize = probe_video_size(p)
-            if below_size_floor(vsize, min_edge):
-                too_small += 1
+            # Several clips are sampled at once, each into a folder of its own.
+            return None, lambda: prepare_clip(p, frame_work / str(i), args.min_edge, args.video_every)
+        rel, folder = inside(p)
+        res = PhotoResult(path=str(p), rel_path=rel, folder=folder, filename=p.name,
+                          mtime=st.st_mtime, size=st.st_size)
+        return res, lambda: prepare_photo(p, res, out_dir, args.min_edge, *pictures)
+
+    def count_one():
+        nonlocal units_done
+        units_done += 1
+        RUN.scored = units_done
+        RUN.scoring_secs = time.time() - started
+
+    started_jobs = collections.deque()
+
+    def calls():
+        for item in enumerate(todo, 1):
+            res, call = start(item)
+            started_jobs.append(res)
+            yield call
+
+    for (i, (p, st)), job in zip(enumerate(todo, 1), in_order(pool, calls(), ahead)):
+        res = started_jobs.popleft()
+
+        # ---------------- video: score the sampled frames -------------------
+        if is_video(p):
+            rel, folder = inside(p)
+            try:
+                clip = outcome(job)
+            except TooSmall as exc:
                 if cache.forget_video(str(p)):
                     cache.commit()
                 log(f"  [{i}/{len(todo)}] {p.name}: skipped, "
-                    f"{vsize[0]}x{vsize[1]} is under the {min_edge}px floor")
+                    f"{exc.size[0]}x{exc.size[1]} is under the {args.min_edge}px floor")
                 continue
-            try:
-                duration = probe_duration(p)
-                # Once per clip, before the frames are sampled. Every frame
-                # below is dated from this one reading plus its own offset.
-                created = probe_video_created(p)
-                frames = sample_video_frames(p, frame_work, every=args.video_every)
             except Exception as exc:
                 cache.forget_video(str(p))
-                bad = PhotoResult(path=str(p), rel_path=str(rel), folder=folder,
+                bad = PhotoResult(path=str(p), rel_path=rel, folder=folder,
                                   filename=p.name, mtime=st.st_mtime, size=st.st_size,
                                   source_type="video_frame", source_video=str(p),
                                   error=f"{type(exc).__name__}: {exc}")
@@ -3018,86 +3826,72 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
                 continue
 
             log(f"  [{i}/{len(todo)}] {p.name}: "
-                f"{hhmmss(duration) if duration else '?'} -> {len(frames)} frames "
+                f"{hhmmss(clip.duration) if clip.duration else '?'} -> {len(clip.frames)} frames "
                 f"every {args.video_every:g}s")
 
             # Frames from an earlier version of the clip go, not only the ones at
             # the same times.
             cache.forget_video(str(p))
             kept = 0
-            for ts, jpg in frames:
-                vpath = make_virtual_path(p, ts)
-                res = PhotoResult(
-                    path=vpath,
-                    rel_path=f"{rel}{VIRTUAL_SEP}{ts:.3f}",
-                    folder=folder,
-                    filename=f"{p.name} @ {hhmmss(ts)}",
-                    mtime=st.st_mtime,
-                    size=st.st_size,
-                    source_type="video_frame",
-                    source_video=str(p),
-                    timestamp_s=ts,
-                    # When this frame was actually shot: the clip's start plus
-                    # how far into it this one sits. None when the camera
-                    # recorded no date, which sorts to the bottom like any
-                    # other undated photograph.
-                    taken_at=frame_taken_at(created, ts),
-                    # The clip's dimensions, because that is what an extracted
-                    # still will be. The proxy JPEG being scored is smaller.
-                    width=vsize[0] if vsize else None,
-                    height=vsize[1] if vsize else None,
-                )
+            shots = [(jpg, PhotoResult(
+                path=make_virtual_path(p, ts),
+                rel_path=f"{rel}{VIRTUAL_SEP}{ts:.3f}",
+                folder=folder,
+                filename=f"{p.name} @ {hhmmss(ts)}",
+                mtime=st.st_mtime,
+                size=st.st_size,
+                source_type="video_frame",
+                source_video=str(p),
+                timestamp_s=ts,
+                # When this frame was actually shot: the clip's start plus
+                # how far into it this one sits. None when the camera
+                # recorded no date, which sorts to the bottom like any
+                # other undated photograph.
+                taken_at=frame_taken_at(clip.created, ts),
+                # The clip's dimensions, because that is what an extracted
+                # still will be. The proxy JPEG being scored is smaller.
+                width=clip.size[0] if clip.size else None,
+                height=clip.size[1] if clip.size else None,
+            )) for ts, jpg in clip.frames]
+            jobs = in_order(pool, [functools.partial(prepare_frame, jpg, res, out_dir, *pictures)
+                                   for jpg, res in shots], ahead)
+            for (_, res), job in zip(shots, jobs):
                 try:
-                    img = open_image(jpg).convert("RGB")
-                    _score_one(img, res, scorer, out_dir,
-                               not args.no_thumbs, not args.no_previews)
+                    score_prepared(outcome(job), res, scorer)
                     kept += 1
                 except Exception as exc:
                     res.error = f"{type(exc).__name__}: {exc}"
                     log_traceback(args.verbose)
                 cache.upsert(res)
-                units_done += 1
-                RUN.scored = units_done
-                RUN.scoring_secs = time.time() - started
+                count_one()
 
-            cache.commit()
-            log(f"      scored {kept}/{len(frames)} frames")
+            with RUN.part(PART_SAVE_SCORES):
+                cache.commit()
+            log(f"      scored {kept}/{len(clip.frames)} frames")
+            for _, jpg in clip.frames:
+                with contextlib.suppress(OSError):
+                    jpg.unlink()        # a library of clips would fill the drive
             continue
 
         # ---------------- still photograph ----------------------------------
-        res = PhotoResult(
-            path=str(p),
-            rel_path=str(rel),
-            folder=folder,
-            filename=p.name,
-            mtime=st.st_mtime,
-            size=st.st_size,
-        )
         try:
-            img = load_image(p, max(PREVIEW_SIZE, BLUR_SIZE))
-            # Backstop for the formats read_dimensions() cannot measure without
-            # decoding - RAW, in practice. Reaching this is close to unheard of,
-            # but a decoded size is authoritative and costs nothing to check.
-            if below_size_floor(img.info.get("psc_native"), min_edge):
-                w, h = img.info["psc_native"]
-                log(f"  [{i}/{len(todo)}] {p.name}: skipped, "
-                    f"{w}x{h} is under the {min_edge}px floor")
-                cache.forget(str(p))
-                cache.commit()
-                continue
-            _score_one(img, res, scorer, out_dir,
-                       not args.no_thumbs, not args.no_previews)
+            score_prepared(outcome(job), res, scorer)
+        except TooSmall as exc:
+            log(f"  [{i}/{len(todo)}] {p.name}: skipped, "
+                f"{exc.size[0]}x{exc.size[1]} is under the {args.min_edge}px floor")
+            cache.forget(str(p))
+            cache.commit()
+            continue
         except Exception as exc:
             res.error = f"{type(exc).__name__}: {exc}"
             log_traceback(args.verbose)
 
         cache.upsert(res)
-        units_done += 1
-        RUN.scored = units_done
-        RUN.scoring_secs = time.time() - started
+        count_one()
 
         if i % 25 == 0 or i == len(todo):
-            cache.commit()
+            with RUN.part(PART_SAVE_SCORES):
+                cache.commit()
             elapsed = time.time() - started
             rate = units_done / max(elapsed, 1e-6)
             eta = (len(todo) - i) / max(i / max(elapsed, 1e-6), 1e-6)
@@ -3106,10 +3900,16 @@ def run_scoring(root: Path, out_dir: Path, cache: Cache, args) -> None:
 
     cache.commit()
 
-    # Sampled frames were only ever scoring proxies; the real stills come later.
-    if frame_work.exists():
-        import shutil as _sh
-        _sh.rmtree(frame_work, ignore_errors=True)
+
+def still_path(out_dir: Path, video: str, mtime: float, ts: float, score: float,
+               fmt: str) -> Path:
+    """Where a still from a clip goes."""
+    # Cameras reuse names - every card has an MVI_0001 - so the folder also
+    # says which clip, and which version of it, the still came from.
+    which = hashlib.sha256(f"{video}|{mtime:.0f}".encode()).hexdigest()[:6]
+    stem = Path(video).stem
+    return (out_dir / "extracted_stills" / f"{stem}-{which}"
+            / f"{stem}_{ts:08.2f}s_{score:.0f}.{fmt}")
 
 
 def run_extraction(cache: Cache, out_dir: Path, fmt: str = VIDEO_EXTRACT_FORMAT) -> int:
@@ -3138,11 +3938,7 @@ def run_extraction(cache: Cache, out_dir: Path, fmt: str = VIDEO_EXTRACT_FORMAT)
 
         ts = row["timestamp_s"] or 0.0
         vpath = Path(video)
-        # Cameras reuse names - every card has an MVI_0001 - so the folder also
-        # says which clip, and which version of it, the still came from.
-        which = hashlib.sha256(f"{video}|{row['mtime']:.0f}".encode()).hexdigest()[:6]
-        dest = (dest_root / f"{vpath.stem}-{which}"
-                / f"{vpath.stem}_{ts:08.2f}s_{row['composite']:.0f}.{fmt}")
+        dest = still_path(out_dir, video, row["mtime"], ts, row["composite"], fmt)
 
         if dest.exists() and dest.stat().st_size > 0:
             cache.set_extracted(row["path"], str(dest))
@@ -5636,7 +6432,8 @@ def filter_hidden(rows, root: Path, min_edge: int = MIN_IMAGE_EDGE, quiet: bool 
     elif not quiet:
         log(f"Note:      {root} is not reachable, so the report is built from "
             f"the database alone - photographs that have moved or been hidden "
-            f"since the last scan may still appear.")
+            f"since the last scan may still appear. If you moved the library, give "
+            f"its new place with --root.")
 
     if quiet:
         return by_path
@@ -5693,7 +6490,8 @@ def build_reports(cache: Cache, out_dir: Path, root: Path,
             log(f"             and {len(back) - 10} more")
         log("           If you didn't mean to show them, hide them again and save the tags. "
             "Publishing to Ghost will ask before it includes them.")
-    note_moved(keys)
+    if root.is_dir():                   # otherwise none of them can be found, moved or not
+        note_moved(keys)
     save_hide_record(out_dir, hidden | keys, (returned | was_hidden) - hidden - keys - unhidden)
 
     # The reports carry every row, so that a photograph can be unhidden there.
@@ -5786,6 +6584,18 @@ def libraries_in(out_dir: Path) -> list[Path]:
     return sorted(Path(r) for r in roots if r)
 
 
+def has_scores(out_dir: Path) -> bool:
+    """Whether anything has been scored in an output folder."""
+    db = out_dir / "scores.sqlite3"
+    if not db.exists():
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            return conn.execute("SELECT 1 FROM photos LIMIT 1").fetchone() is not None
+    except sqlite3.Error:
+        return True                     # unsure, so its ids stay as they are
+
+
 def mixed_libraries(out_dir: Path) -> bool:
     """Whether an output folder holds more than one library, having named them."""
     known = libraries_in(out_dir)
@@ -5820,6 +6630,43 @@ def from_older_version(out_dir: Path) -> bool:
     return True
 
 
+class InUse(Exception):
+    """Another run is using the output folder."""
+
+
+@contextlib.contextmanager
+def only_run(out_dir: Path):
+    """
+    Keep an output folder to one run at a time. Raises InUse.
+
+    The operating system holds the lock and lets go of it when the run ends,
+    however it ends, so a crash never leaves a folder locked. The file stays: to
+    delete it could take it from under a run that is just starting.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fh = None
+    try:
+        fh = open(out_dir / LOCK_FILE, "a+b")
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if fh and exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            fh.close()
+            raise InUse from exc
+        # Some network drives have no locks. Go on, as before there were any.
+        log(f"Note:      can't tell whether another run is using this output folder ({exc})")
+    try:
+        yield
+    finally:
+        if fh:
+            fh.close()
+
+
 def same_folder(a: Path, b: Path) -> bool:
     if os.path.normcase(a) == os.path.normcase(b):
         return True
@@ -5829,14 +6676,42 @@ def same_folder(a: Path, b: Path) -> bool:
         return False
 
 
+def is_moved(out_dir: Path, was: Path, root: Path) -> bool:
+    """Whether root holds the library scored in out_dir from another folder."""
+    # A folder inside the library holds some of its photographs, and one around
+    # it all of them, without anything having moved.
+    if was.is_dir() and overlaps(was, root):
+        return False
+    # Paths from another operating system can't be rewritten for this one.
+    if ("\\" in str(was)) != ("\\" in str(root)):
+        return False
+    found, scored = found_at(out_dir, root)
+    return scored > 0 and found / scored >= MOVED_LIBRARY_SHARE
+
+
+def confirm_moved(out_dir: Path, was: Path, root: Path, yes: bool) -> bool:
+    """Ask before taking up the library in its new place."""
+    log(f"Moved:     this output folder's library was {was}.")
+    log(f"           {root} has the same photographs.")
+    if still_there(out_dir):
+        log("           The old folder still has some too, and only one of them can be used from now on.")
+    if yes:
+        return True
+    answer = ask(f"Type 'yes' to use {root}, keeping scores, tags and hearts: ")
+    if answer is None:
+        log("           Nobody is here to answer. Add --yes to go on without being asked.")
+    return answer == "yes"
+
+
 def choose_library(given: Optional[str], out_dir: Path, reset: bool,
-                   needs_photos: bool) -> Optional[Path]:
+                   needs_photos: bool, yes: bool = False) -> Optional[Path]:
     """
     The library this run works on, or None, having said why, if it can't go on.
 
     An output folder holds one library, and remembers which, so --root is only
     needed the first time. Another library is never added to it: its photographs
-    would join the report, and the next gallery published, unasked.
+    would join the report, and the next gallery published, unasked. The same one
+    in a new place is welcome, after asking, unless yes.
     """
     known = libraries_in(out_dir)
     if not given and not known:
@@ -5854,6 +6729,11 @@ def choose_library(given: Optional[str], out_dir: Path, reset: bool,
             log(f"ERROR: root not found: {root}")
             log(f"       This output folder's library is {known[0]}. Leave out --root to use it.")
             return None
+        if is_moved(out_dir, known[0], root):
+            if confirm_moved(out_dir, known[0], root, yes):
+                return root
+            log("       Nothing was changed.")
+            return None
         inside = known[0] in root.parents
         log(f"ERROR: this output folder already holds the scores for {known[0]}.")
         log(f"       You asked for {root}. Nothing was changed.")
@@ -5862,12 +6742,15 @@ def choose_library(given: Optional[str], out_dir: Path, reset: bool,
             f"       - To score a folder inside {known[0]}, use --folder.")
         log("       - To keep both libraries, add --out with another folder.")
         log(f"       - To replace {known[0]} with this one, add --reset. This erases its scores.")
+        if not known[0].is_dir():
+            log(f"       {known[0]} is not there any more. If this is the same library in a new place,")
+            log("       fewer than half of its photographs are in it, so check the folder.")
         return None
     if not root.is_dir() and (needs_photos or reset or not known):
         log(f"ERROR: root not found: {root}")
         if known:
             log("       Is the drive connected? If you moved the library, give its new place with")
-            log("       --root and --reset, which scores it again.")
+            log("       --root. Its scores, tags and hearts are kept.")
         return None
     return root
 
@@ -5902,7 +6785,7 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
         log(f"Refusing to reset: {out_dir} is a filesystem or home root.")
         return False
 
-    if not out_dir.exists():
+    if not out_dir.exists() or [p.name for p in out_dir.iterdir()] == [LOCK_FILE]:
         log(f"Nothing to reset - {out_dir} does not exist yet.")
         return True
 
@@ -5910,7 +6793,7 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
     # --out still works. Deleting a directory full of someone else's files because
     # they mistyped --out would be unforgivable, so anything unrecognised is
     # refused outright.
-    contents = list(out_dir.iterdir())
+    contents = [p for p in out_dir.iterdir() if p.name != LOCK_FILE]
     ours = (out_dir / "scores.sqlite3").exists()
     if contents and not ours:
         log(f"Refusing to reset: {out_dir} exists but has no scores.sqlite3, so it "
@@ -5961,7 +6844,7 @@ def run_reset(root: Path, out_dir: Path, assume_yes: bool) -> bool:
         log(f"  {TAGS_FILE} will be PRESERVED - tags are your work, not output.")
 
     others = sorted(n for n, p in names.items()
-                    if p not in doomed and n not in (TAGS_FILE, HIDDEN_FILE)
+                    if p not in doomed and n not in (TAGS_FILE, HIDDEN_FILE, LIBRARY_FILE)
                     and not n.startswith("psc-web-hidden"))
     if others:
         log(f"  Left alone, since Photo Scout did not make them: {', '.join(others[:6])}"
@@ -6025,7 +6908,12 @@ def main(argv=None) -> int:
                          "calibration) and start over. Only ever removes the script's "
                          "own output directory; your photographs are untouched.")
     ap.add_argument("--yes", "-y", action="store_true",
-                    help="Skip the --reset confirmation prompt")
+                    help="Answer yes to every question: deleting the results with --reset, and "
+                         "keeping the scores of photographs that were renamed or moved")
+    ap.add_argument("--workers", type=int, metavar="N",
+                    help=f"How many photographs to read and measure at a time (default: about one "
+                         f"for each processor core, up to {MAX_WORKERS}). Lower it to keep the "
+                         f"computer free for other work. Scores are the same either way")
     ap.add_argument("--report-only", action="store_true", help="Rebuild reports, score nothing")
     ap.add_argument("--strong-top", action="store_true",
                     help="Write a report of only the TOP PICK and STRONG photographs, as "
@@ -6087,10 +6975,14 @@ def main(argv=None) -> int:
         log("       Wanted a hex value like #b09468 or #b96, and nothing else.")
         return 2
 
+    if args.workers is not None and args.workers < 1:
+        log("ERROR: --workers needs to be 1 or more.")
+        return 2
+
     out_dir = Path(args.out).expanduser().resolve() if args.out else DEFAULT_OUT_DIR
     # Reports and calibration work from what is saved, so the drive can be away.
     root = choose_library(args.root, out_dir, args.reset,
-                          needs_photos=not (args.report_only or args.calibrate))
+                          needs_photos=not (args.report_only or args.calibrate), yes=args.yes)
     if root is None or (not args.reset and from_older_version(out_dir)):
         return 2
 
@@ -6105,25 +6997,59 @@ def main(argv=None) -> int:
         log(f"       {DEFAULT_OUT_DIR}")
         return 2
 
+    try:
+        with only_run(out_dir):
+            return run_in(root, out_dir, args, sys.argv[1:] if argv is None else argv)
+    except InUse:
+        log(f"ERROR: another run of Photo Scout is using {out_dir}.")
+        log("       Nothing was changed. Wait for it to finish. To work on another library at the")
+        log("       same time, give that one an output folder of its own with --out.")
+        return 2
+
+
+def run_in(root: Path, out_dir: Path, args, argv: list[str]) -> int:
+    """The run itself, with the output folder to itself."""
+    known = libraries_in(out_dir)
+    was = known[0] if known and not same_folder(root, known[0]) else None
+    try:
+        library = load_library(out_dir)
+    except LibraryUnreadable as exc:
+        explain_library_unreadable(exc)
+        return 2
+    fresh = not library.file.exists()
+    followed = bool(args.reset and was and is_moved(out_dir, was, root))
+    if (fresh and not has_scores(out_dir)) or (args.reset and was and not followed):
+        # Nothing of this library has been published, so its ids can be its own.
+        library, fresh = Library(out_dir, secrets.token_hex(4)), True
     if args.reset:
         if not run_reset(root, out_dir, args.yes):
             return 1
-    out_dir.mkdir(parents=True, exist_ok=True)
+        if followed:
+            library.note_home(was, root)
+            fresh = True
     global RUN
-    with logging_to(out_dir / LOG_DIR, sys.argv[1:] if argv is None else argv):
+    with logging_to(out_dir / LOG_DIR, argv):
         log(f"Library (read-only): {root}")
         log(f"Output:              {out_dir}")
+        if fresh:
+            library.save()
         cache = Cache(out_dir / "scores.sqlite3")
+        # The run is timed from here, and summarized at the end - or at Ctrl+C,
+        # with the time so far, before the "progress is saved" message.
+        RUN = RunSummary()
+        moved = bool(was and not args.reset)
+        if moved:
+            with RUN.stage("Library move"):
+                move_library(cache, out_dir, was, root, library)
+        follow_tags(out_dir, root, library,
+                    {r["source_video"] or r["path"] for r in cache.all_rows()})
 
         # A saved calibration applies to every mode, so newly scored photos are
         # judged on the same scale as everything already in the database.
         existing_cal = None if args.calibrate else load_calibration(out_dir)
 
-        # Everything below is timed, and summarized at the end - or at Ctrl+C,
-        # with the time so far, before the "progress is saved" message.
-        RUN = RunSummary()
         try:
-            rc = run_modes(args, root, out_dir, cache, existing_cal)
+            rc = run_modes(args, root, out_dir, cache, existing_cal, moved)
         except KeyboardInterrupt:
             RUN.log(stopped=True)
             raise
@@ -6134,6 +7060,15 @@ def main(argv=None) -> int:
             log("internet connection, then run the same command again. Anything already")
             log("scored is saved.")
             return 1
+        except Stopped:
+            log("Stopped. Nothing was changed.")
+            return 1
+        except TagsUnreadable as exc:
+            log(f"ERROR: {exc}.")
+            log("       Photographs have been renamed, and without that file there's no telling which")
+            log("       are hidden. Nothing was changed. Fix it, or remove it if you hide nothing, then")
+            log("       run the same command again.")
+            return 1
         finally:
             cache.close()             # Windows cannot delete or move an open file
         if rc == 0:
@@ -6142,7 +7077,7 @@ def main(argv=None) -> int:
 
 
 def run_modes(args, root: Path, out_dir: Path, cache: "Cache",
-              existing_cal: Optional[dict]) -> int:
+              existing_cal: Optional[dict], library_moved: bool = False) -> int:
     """The work itself, one stage at a time, each timed into RUN."""
     def reports():
         with RUN.stage("Reports"):
@@ -6183,7 +7118,7 @@ def run_modes(args, root: Path, out_dir: Path, cache: "Cache",
     else:
         with RUN.stage("Scoring") as entry:
             try:
-                run_scoring(root, out_dir, cache, args)
+                run_scoring(root, out_dir, cache, args, library_moved)
             finally:
                 # Filled in on the way out either way, so a run stopped with
                 # Ctrl+C still says how far it got. The rate is over the

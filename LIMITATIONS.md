@@ -67,9 +67,11 @@ critique, run a local vision-language model over the shortlist as a second pass.
 **An output folder holds one library.** A second one needs its own `--out`. There is no way to
 combine two in one report, except to put them under one folder and use that as `--root`.
 
-**Moving the library means scoring it again.** Results are kept by each photograph's full path, so
-a new location needs `--root` and `--reset`. Photographs hidden with the hide box are also
-remembered by path, and have to be hidden again. Hide them before publishing.
+**A few moved photographs count as new.** Most are recognized and keep everything (README, "Moving and
+renaming photographs"). These are not: a photograph edited as well as renamed between two runs,
+identical copies that all moved at once, one that went to another library, and a clip whose modified
+date was lost. They are scored again, and lose their tags and hearts. If one was hidden, hide it again
+before publishing.
 
 ## Near-duplicates
 
@@ -163,7 +165,8 @@ database records each file's path at scoring time, so the report checks whether
 each file is still there. This is what makes hiding work on already-scored
 photographs (README §11), and it means a report never lists pictures that are not
 in your library. Their rows stay in the database, so moving a folder back restores
-them with no rescore.
+them with no rescore. Moved photographs return at the next scoring run, which recognizes
+them in their new place.
 
 **If the library is unreachable** — an unplugged drive, an unmounted share — that
 check is skipped entirely and the report is built from the database alone, with a

@@ -186,7 +186,7 @@ def show_hidden():
 
     scout()
     start = table()
-    pid = {n: pg.photo_id_for(str(Path(r["path"]).relative_to(LIB))) for n, r in start.items()}
+    pid = {n: ps.load_library(OUT).photo_id(str(Path(r["path"]).relative_to(LIB))) for n, r in start.items()}
     path = {n: r["path"] for n, r in start.items()}
     COPIES = {n for n, r in start.items() if r["dup_of"]}
     KEEPER = next(n for n, r in start.items() if not r["dup_of"]

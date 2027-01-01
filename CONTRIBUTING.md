@@ -2,8 +2,8 @@
 
 Contributions are welcome: patches, documentation, and bug reports alike.
 
-Field reports are particularly valuable. Photo Scout is exercised by twenty-six
-test suites, but a test library is a model of a real one, and models have edges. RAW
+Field reports are particularly valuable. Photo Scout has a large set
+of tests, but a test library is a model of a real one, and models have edges. RAW
 files from a camera the project has not met, a folder structure nobody anticipated,
 an archive an order of magnitude larger than the ones it was built against — those
 are the conditions that turn up the interesting faults, and they are hard to
@@ -103,6 +103,8 @@ images; and say `encoding="utf-8"` when reading or writing text.
 | `_selftest_strongtop.py` | The `--strong-top` report beside the full one, from a shared database |
 | `_selftest_hidden.py` | `hide_from_photo_scout` folders |
 | `_selftest_groups.py` | Which look-alikes count as near-duplicates |
+| `_selftest_moves.py` | Renamed photographs, moved libraries, and ids that two libraries cannot share |
+| `_selftest_parallel.py` | Several photographs at a time give the same results as one, and one run at a time for each output folder |
 | `_selftest_hide.py` | The hide box on a card: the page, the CSV files, publishing, and nothing coming back unasked |
 | `_selftest_ghost_flags.py` | `--all-photos` and `--show-hidden` on Ghost: what a page has with and without them, the warning, and bringing hide choices home |
 | `_selftest_minsize.py` | The size floor, and that resolution never moves a score |

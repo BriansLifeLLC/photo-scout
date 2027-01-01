@@ -46,8 +46,13 @@ The gallery needs a stable identifier per photograph that is safe to expose
 publicly.
 
 ```
-photo_id = sha256(relative_path_using_forward_slashes).hexdigest()[:16]
+photo_id = sha256(library_code + "\n" + relative_path_using_forward_slashes).hexdigest()[:16]
 ```
+
+The path is in lower case, and is the one the photograph had when it was first scored, so a
+rename keeps its id. The code is random, one for each library, and kept with the renames in
+`library.json` in the output folder. A library from before there were codes has none, and its
+ids are made from the path alone, as they always were.
 
 Example: `2011-06-28 Yellowstone/DSC_0989.NEF`
 → `a3f9c1d84b0e7726`
@@ -361,7 +366,7 @@ the day one needs more than that.
 Docker `healthcheck` or a cron `curl` that emails on failure.
 
 **Republishing the gallery does not touch hearts.** They key on `photo_id`, which
-is derived from the relative path, so re-running the publish script — or
+is derived from the relative path and `library.json`, so re-running the publish script — or
 `photo_scout.py --reset` and a full rescore — leaves every heart intact. This is
 the same principle as keeping tags out of `scores.sqlite3`.
 

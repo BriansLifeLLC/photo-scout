@@ -695,6 +695,11 @@ def load_shortlist(scores_db: Path, out_dir: Path, root: Optional[Path] = None,
     rows = conn.execute("SELECT * FROM photos WHERE error IS NULL AND dup_of IS NULL").fetchall()
     every = conn.execute("SELECT path, rel_path, filename, dup_of FROM photos").fetchall()
     conn.close()
+    library = ps.load_library(out_dir)
+    lib_root = next((lib for lib in map(library_root, every) if lib), None)
+    if lib_root:
+        ps.follow_tags(out_dir, Path(lib_root), library,
+                       {ps.split_virtual_path(r["path"])[0] for r in every})
     ps.import_web_hides(out_dir, every)
     keys = ps.hide_keys(ps.read_tags_file(out_dir))      # raises if it can't be trusted
     was_hidden, returned = ps.load_hide_record(out_dir)
@@ -756,7 +761,7 @@ def load_shortlist(scores_db: Path, out_dir: Path, root: Optional[Path] = None,
         if not there:
             missing += 1
             continue
-        pid = photo_id_for(rel)
+        pid = library.photo_id(rel)
         if r["path"] in returned:
             back[pid] = sorted(ps.with_near_duplicates(every, {r["path"]}))
         # photo_scout names previews with the same hash as thumbnails; only the
@@ -5035,6 +5040,9 @@ def run(argv, opened: list[Manifest]) -> int:
     hides: dict = {}
     try:
         items = load_shortlist(scores, out_dir, hides=hides, all_photos=args.all_photos)
+    except ps.LibraryUnreadable as exc:
+        ps.explain_library_unreadable(exc)
+        return 2
     except ps.TagsUnreadable as exc:
         ps.log(f"ERROR: {exc}.")
         ps.log("       Nothing was published: without it, there's no telling which "

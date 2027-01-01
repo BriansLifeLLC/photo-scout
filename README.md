@@ -367,7 +367,7 @@ updating, and fixing an install that went wrong.
 |---|---|
 | Python | 3.11 or newer |
 | Platforms | Linux, macOS, Windows. Every change is tested on Linux and Windows |
-| GPU | Optional. NVIDIA CUDA is used when present; CPU works, roughly 6x slower |
+| GPU | Optional. NVIDIA CUDA is used when present; CPU works, but takes hours instead of minutes |
 | Memory | 8 GB of RAM. Scoring uses about 3 GB, or 4 GB with 200-megapixel photographs |
 | GPU memory | 4 GB or more (estimated). It doesn't depend on photograph size |
 | Disk | ~2 GB for the models, plus the Python packages and ~300 KB per photograph |
@@ -431,10 +431,33 @@ nothing and tells you the options:
   python photo_scout.py --root /path/to/other/photos --out ./other_scout
   python photo_scout.py --out ./other_scout --report-only
   ```
-- **To replace the library,** or if you've moved it, add `--reset`, which erases its scores and
-  starts again.
+- **To replace the library,** add `--reset`, which erases its scores and starts again.
 
 This keeps photographs from one library from turning up in another's report or gallery.
+
+Two libraries can be scored at the same time, each with its own `--out`, though one after the other
+is about as fast. A second run on an output folder that is in use stops and changes nothing.
+
+### Moving and renaming photographs
+
+Reorganize whenever you like. A photograph keeps its scores, tags, **hide** tick and hearts.
+
+- **Renamed or moved inside the library:** run Photo Scout again, without `--report-only`. It lists
+  what it recognized, by size, modified date and the picture itself, and asks: `yes` keeps
+  everything, `new` scores them as new photographs, and anything else stops.
+- **The whole library moved:** give the new place once, with `--root /new/place`. New folders and
+  renames on the way are fine. It asks first, and refuses if fewer than half of the photographs are
+  there.
+
+Stopping changes nothing. A scheduled run needs `--yes`, or it stops when it finds a rename.
+
+Do this before publishing: until then, renamed photographs are left out of the gallery. A few can't be
+recognized and count as new, so **hide them again if they were hidden**; see
+[LIMITATIONS.md](LIMITATIONS.md).
+
+**Keep `library.json`** in the output folder. It remembers what moved and gives each library its own
+photograph IDs, so that two with the same file names don't share hearts on Ghost. To publish the
+same library from a second computer, copy the file there before its first run.
 
 ### Options
 
@@ -445,7 +468,8 @@ This keeps photographs from one library from turning up in another's report or g
 | `--limit 50` | Stop after 50 new images — good for a quick calibration pass |
 | `--rescore` | Run the models on every photo again, even ones already scored (use after changing the prompts) |
 | `--reset` | Delete all previous results and start over (see below) |
-| `--yes` | Skip the `--reset` confirmation |
+| `--yes` | Answer yes to every question: the `--reset` confirmation, and keeping the scores of photographs that were renamed or moved |
+| `--workers 4` | How many photographs to read and measure at a time. Normally about one per processor core, up to 8. Lower it to use the computer during a run (see [Expected runtime](#expected-runtime)); the scores are the same |
 | `--report-only` | Rebuild the reports from the database, score nothing |
 | `--omit-hidden` | Leave the photographs you've hidden out of the report file altogether, for sharing (see section 11). The Ghost script leaves them out by default and has `--show-hidden` instead |
 | `--strong-top` | Make a report of only the top picks and strong photographs, instead of the full one (see section 6) |
@@ -498,12 +522,12 @@ it — the run that follows re-fits the scale automatically.
 | Changed the subject prompts or `SCORING_SIZE` | `--rescore` — re-scores, keeps the database |
 | One folder needs redoing | `--rescore --folder "NAME"` |
 | Genuinely want a clean slate | `--reset` |
-| Moved the library, or want a different one here | `--root /new/place --reset` |
+| Moved the library | `--root /new/place` (keeps the scores) |
+| Want a different library here | `--root /other/photos --reset` |
 
 `--rescore` re-scores and overwrites in place, which is almost always what you want.
-A true `--reset` is only needed to clear stale rows out of the database — for
-example after moving or deleting a lot of files. The report already leaves out
-anything no longer on disk.
+A true `--reset` is only needed to clear stale rows out of the database, for example after
+deleting a lot of files. The report already leaves out anything no longer on disk.
 
 ### `--folder` scopes scoring, not the report
 
@@ -524,9 +548,17 @@ folder" is two clicks.
 
 ### Expected runtime
 
-Roughly **15–25 minutes for 3,500 photographs** on a mid-range NVIDIA GPU. On CPU,
-closer to **2–3 hours**.
+About **15 minutes for 3,500 photographs**, measured with an RTX 3080 and an 8-core processor. Without
+an NVIDIA card, allow **2–3 hours**.
 Either way it is one-time, free, and resumable.
+
+Photographs are read and measured several at a time, while the graphics card scores them one by one.
+The summary at the end of a run shows where the time went. If **Waiting for photos** is a large share,
+the processor or the drive is what holds the run back, not the graphics card.
+
+**To use the computer during a run,** add `--workers 4`, or fewer. That leaves more of the processor
+free, and may cost little or no time: on the computer above, 4 workers were as fast as 8. It doesn't
+lighten the load on the graphics card.
 
 ---
 
@@ -595,6 +627,8 @@ Everything lands in `_photo_scout/` beside the script (override with `--out`):
 - **`tags.json`** — your tags. Hand-authored, so `--reset` preserves it. Git
   ignores it because it lists each photograph's full path; back it up by copying
   it elsewhere.
+- **`library.json`** — what has been renamed, and what ties your photographs to their hearts
+  and uploads on Ghost. `--reset` preserves it. Back it up with `tags.json`.
 
 ### On a phone or tablet
 
@@ -1041,7 +1075,7 @@ folder with a special name. Ticking is quicker; the folder is safer.
 | In the local report | Yes, with **Hidden** turned on | No |
 | On a normal Ghost page | No | No |
 | On a Ghost page made with [`--show-hidden`](#showing-hidden-photographs-on-ghost) | **Yes, and its image is uploaded** | No |
-| Depends on | `tags.json` being saved, and the file staying where it is | Only the folder's name |
+| Depends on | `tags.json` being saved, and Photo Scout recognizing the file if you move it | Only the folder's name |
 
 **The local report and the Ghost page treat hidden photographs in opposite ways by default**,
 because only you see one of them, and anyone might see the other:
@@ -1096,8 +1130,9 @@ Photo Scout guards against hidden photographs coming back by accident:
 - The photographs it hides are hidden in both reports, `report.html` and
   `report_strong_top.html`, so tags saved from either one keep them.
 
-**Hiding goes by where the file is.** Move or rename a hidden photograph and it's no longer
-hidden; the run says when a hidden photograph isn't where it was. A finished gallery has no
+**If you move or rename a hidden photograph,** the next scoring run finds it and it stays hidden.
+The run says so when it can't find one: hide that one again. See
+[Moving and renaming photographs](#moving-and-renaming-photographs). A finished gallery has no
 hide box: tags there belong to each visitor and change nothing for anyone else. To hide
 photographs from the web, publish with [`--show-hidden`](#showing-hidden-photographs-on-ghost).
 
@@ -1142,10 +1177,9 @@ change what's stored, so the script can't hide those rows by matching on the nam
 alone — instead it checks whether each file is still where it was scored. Anything
 that isn't is left out of the report.
 
-That means **photographs you have moved or deleted also drop out of the report**,
-which is almost always what you want: a report shouldn't list pictures that aren't
-in your library. Their rows stay in the database, so moving a folder back restores
-them with no rescore.
+That means **photographs you have moved or deleted also drop out of the report**. Moved ones return
+at the next scoring run (see [Moving and renaming photographs](#moving-and-renaming-photographs)),
+and moving a folder back restores it with no rescore.
 
 ### If the drive isn't plugged in
 
@@ -1157,7 +1191,8 @@ entirely and the report is built from the database alone. You will see:
 ```
 Note:      /path/to/photos is not reachable, so the report is built from the
            database alone - photographs that have moved or been hidden since
-           the last scan may still appear.
+           the last scan may still appear. If you moved the library, give its
+           new place with --root.
 ```
 
 Better to say so than to report that your entire library has vanished.
@@ -1913,7 +1948,7 @@ Full detail — ground rules, how to run the tests, style — is in
 anything inside `--root`. This is the one rule with no exceptions, and
 `tests/_selftest_readonly.py` exists to prove it.
 
-**Prove it, don't assert it.** Twenty-eight suites live in `tests/`; run them
+**Prove it, don't assert it.** The test suites live in `tests/`; run them
 with `python tests/run_all.py`. Several real bugs here were
 caught only because a test drove an actual browser rather than inspecting the
 generated HTML. When you fix something, add the test that would have caught it, and

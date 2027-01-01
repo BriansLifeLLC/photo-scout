@@ -395,7 +395,7 @@ check("exactly one re-upload", len(STATE["uploads"]) - before == 1,
       f"{len(STATE['uploads']) - before}")
 check("and it kept the same filename",
       STATE["uploads"][-1]["sent"] == pg.upload_filename(
-          pg.photo_id_for(victim["rel_path"]), "preview"))
+          pg.ps.load_library(OUT).photo_id(victim["rel_path"]), "preview"))
 
 print("\n=== the manifest lives outside the resettable directory ===")
 check("default manifest is beside the script, not in the output dir",
@@ -419,7 +419,7 @@ extra = STATE["uploads"][before:]
 # one preview deliberately brightened earlier differs from what is in the
 # manifest, so exactly that file should re-upload and nothing else - proving the
 # manifest keys on CONTENT, not on "did the file get rewritten".
-victim_preview = pg.upload_filename(pg.photo_id_for(victim["rel_path"]), "preview")
+victim_preview = pg.upload_filename(pg.ps.load_library(OUT).photo_id(victim["rel_path"]), "preview")
 check("only genuinely-changed content re-uploads after a full rescore",
       [u["sent"] for u in extra] == [victim_preview],
       f"{len(extra)} re-uploaded: {[u['sent'] for u in extra][:3]}")
